@@ -103,6 +103,9 @@ export default function ModelForm({ v, narrow, top }) {
       effort_levels: cur.effort_levels && cur.effort_levels.length ? cur.effort_levels : editP.effort_levels
     }))
   }
+  // 输入上限的自动值：窗口 − 输出上限。留空就走这个，不需要人填。
+  const autoPrompt = (Number(editP.context_window) || 0) - (Number(editP.max_tokens_out) || 8192)
+  const PROMPT_HINT = '留空自动 = 窗口 − 输出上限' + (autoPrompt > 0 ? `（当前 ${autoPrompt}）` : '')
   const levels = (editP.effort_levels || []).length
     ? ['none', ...editP.effort_levels.filter(x => x !== 'none')]
     : ['none', 'low', 'medium', 'high', 'max']
@@ -191,7 +194,7 @@ export default function ModelForm({ v, narrow, top }) {
               .map(x => <option key={x} value={x}>{x}</option>)}
           </select>
         </Field>
-        <Field label="输入上限 (tokens)" hint="留空按窗口的 80%">
+        <Field label="输入上限 (tokens)" hint={PROMPT_HINT}>
           <input type="number" min="0" max="1000000" placeholder="自动"
             value={editP.max_prompt_tokens || ''}
             onChange={e => set('max_prompt_tokens', Number(e.target.value) || 0)} />

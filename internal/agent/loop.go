@@ -44,6 +44,17 @@ func (a *Agent) maxTokens() int {
 	if a.profile.MaxPromptTokens > 0 {
 		return a.profile.MaxPromptTokens
 	}
+	// 没显式配就按窗口推导：能发的输入 = 窗口 − 输出上限。
+	// 原来是退回常量 105000（按 131072 窗口定的），于是 512K 窗口的模型
+	// 也只有 105K 的输入预算 —— 界面上填了窗口大小却不起作用。
+	// 只读 profile 里的值，不在这里问上游：maxTokens 在每轮热路径上，
+	// 走 ContextWindow() 会发 HTTP（测试里还会吃掉 mock 的响应）。
+	// 窗口由界面选模型时从上游列表自动填入，保存时校验必填。
+	if cw := a.profile.ContextWindow; cw > 0 {
+		if b := cw - a.maxTokensOut(); b > 0 {
+			return b
+		}
+	}
 	return defaultMaxPromptTokens
 }
 
@@ -125,14 +136,11 @@ func (a *Agent) CompactPct() int {
 // 要从预算里预留 system prompt 的位置：它不参与裁剪（人格/记忆/时间感/摘要），
 // 但一样占请求体。之前不留余量，body 压到 145,005 时加上 45,000 的 system
 // 仍然顶穿上限（实测 conv 1469 反复爆在同一处）。
-func (a *Agent) systemReserve() int { return a.maxChars() / 4 }
-
 func (a *Agent) compactAt() int {
-	base := a.maxChars() * a.CompactPct() / 100
-	if r := a.systemReserve(); base > r {
-		return base - r
-	}
-	return base
+	// maxChars 本身就是"能发的输入上限"（窗口 − 输出上限），乘一个阈值就是压缩点。
+	// 不要再额外扣 system 预留：那会和阈值叠成 0.8−0.25=0.55，白白浪费一半窗口，
+	// 也是"要手填一堆参数"的根源。阈值默认 80%，剩下的 20% 已经够 system 提示长了。
+	return a.maxChars() * a.CompactPct() / 100
 }
 
 func (a *Agent) compactAtOld() int {
