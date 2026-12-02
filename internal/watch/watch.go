@@ -102,6 +102,17 @@ func (s *Store) Recent(d time.Duration) ([]Event, error) {
 
 // TakeShot 占用一次截图配额：还有额度就 +1 并返回 true。
 // 配额按天算、跨重启保留（放在库里，不放在内存里）。
+// PruneBefore 删掉 t 之前的事件。观察事件一天几百条且只增不减
+//（此前没有任何清理），留一个滚动窗口就够 —— 需要时再摘要成一行。
+func (s *Store) PruneBefore(t time.Time) (int64, error) {
+	r, err := s.db.Exec(`DELETE FROM watch_events WHERE at < ?`, t.Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	n, _ := r.RowsAffected()
+	return n, nil
+}
+
 func (s *Store) TakeShot(max int) (bool, int, error) {
 	day := time.Now().Format("2006-01-02")
 	if _, err := s.db.Exec(`INSERT INTO watch_quota(day,shots) VALUES(?,0)

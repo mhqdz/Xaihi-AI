@@ -121,35 +121,11 @@ func main() {
 		} else {
 			s.SetHooks(hooks)
 		}
-		hooks.OnReload(func(names []string) {
-			logx.Info("触发器已重载 %d 个：%s", len(names), strings.Join(names, ", "))
-		})
 		if hooks != nil {
+			hooks.OnReload(func(names []string) {
+				logx.Info("触发器已重载 %d 个：%s", len(names), strings.Join(names, ", "))
+			})
 			go hooks.Watch(context.Background(), 5*time.Second)
-			// 进程内清扫：钩子的 once/ttl 生命周期 + task_steps 孤儿 + outbox 残留。
-			// 确定性 SQL，不走模型。启动先跑一遍，之后每天一次。
-			go func() {
-				ctx := context.Background()
-				if expired, err := hooks.SweepTables(); err != nil {
-					logx.Warn("清扫：%v", err)
-				} else if len(expired) > 0 {
-					logx.Info("清扫：%d 个钩子到期未触发已归档", len(expired))
-				}
-				t := time.NewTicker(24 * time.Hour)
-				defer t.Stop()
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-t.C:
-						if expired, err := hooks.SweepTables(); err != nil {
-							logx.Warn("清扫：%v", err)
-						} else if len(expired) > 0 {
-							logx.Info("清扫：%d 个钩子到期未触发已归档", len(expired))
-						}
-					}
-				}
-			}()
 		}
 		// 能力缓存只在打开下拉/点刷新时更新，长期不开面板的配置会一直用很旧的数字：
 		// 启动后台补一次过期的（不阻塞启动，失败只记日志）
@@ -177,6 +153,36 @@ func main() {
 				return ok, used
 			})
 			logx.Info("观察器已启动（事件表 watch.db，截图配额 300/天）")
+
+			// 进程内清扫：钩子的 once/ttl 生命周期 + task_steps 孤儿 + outbox 残留
+			// + watch_events 留 14 天（此前只增不减）。确定性 SQL，不走模型、不占配额。
+			// 启动先跑一遍，之后每天一次。
+			go func() {
+				ctx := context.Background()
+				sweepAll := func() {
+					if expired, err := hooks.SweepTables(); err != nil {
+						logx.Warn("清扫：%v", err)
+					} else if len(expired) > 0 {
+						logx.Info("清扫：%d 个钩子到期未触发已归档", len(expired))
+					}
+					if n, err := ws.PruneBefore(time.Now().AddDate(0, 0, -14)); err != nil {
+						logx.Warn("watch_events 清理：%v", err)
+					} else if n > 0 {
+						logx.Info("watch_events 清理 %d 条（留 14 天）", n)
+					}
+				}
+				sweepAll()
+				t := time.NewTicker(24 * time.Hour)
+				defer t.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-t.C:
+						sweepAll()
+					}
+				}
+			}()
 		} else {
 			logx.Warn("观察器初始化失败: %v", err)
 		}
@@ -537,4 +543,3 @@ func hookConv(id int64) string {
 	}
 	return "#" + fmt.Sprint(id)
 }
-
