@@ -152,7 +152,11 @@ func Registry() map[string]*Spec {
 			"quota（每天最多几次，默认 10）、cooldown（秒，默认 3）。不会立刻执行，只是注册。",
 			Params: map[string]any{"name": map[string]any{"type": "string"}, "prompt": map[string]any{"type": "string"},
 				"mode": map[string]any{"type": "string"}, "quota": map[string]any{"type": "integer"},
-				"cooldown": map[string]any{"type": "integer"}}, Required: []string{"name", "prompt"},
+				"cooldown": map[string]any{"type": "integer"},
+				"once": map[string]any{"type": "boolean", "description": "触发一次后自动归档（给自己排的唤醒用它）"},
+				"ttl": map[string]any{"type": "integer", "description": "多少小时内没触发就归档；once 时默认 48"},
+				"class": map[string]any{"type": "string", "description": "standing=常驻（外部脚本长期引用）| transient=一次性"}},
+			Required: []string{"name", "prompt"},
 			Run: runHookAdd},
 		{Name: "hook_list", Category: toolmeta.GroupPersist,
 			Description: "列出已注册的钩子（名字/模式/配额/冷却/属于哪个会话）", Run: runHookList},
@@ -815,7 +819,22 @@ func runWikiDelete(ctx context.Context, args map[string]any, env *Env) (any, err
 // 把"盯着 steam，玩久了提醒我"直接变成一条钩子，不用人去跑命令。
 // 文件仍由 xaihi 维护（Write 负责校验与原子写），热重载 5 秒内生效。
 
-func hookDir() string { return config.DataPath("hooks") }
+func hookDBPath() string { return config.DataPath("xaihi.db") }
+func hookDir() string    { return config.DataPath("hooks") } // 只剩旧文件迁移的来源
+
+// hookManager：与 web 层共用同一个 Manager 单例（同一个 xaihi.db）。
+func hookManager() (*hook.Manager, error) {
+	return hook.Open(hookDBPath(), hookDir(), nil)
+}
+
+// 链式模板 —— 直接给到手里。agent 读返回文本比读工具描述认真得多，
+// 2026-12 的事故就是返回文本只说"5 秒内生效"、没说怎么让它真的响。
+const hookChainHint = `钩子不会自己响，需要外部敲：xaihi trigger <名字>
+两种常见接法：
+① 跟在脚本后面 —— 跑完叫醒自己：
+   systemd-run --user --unit=<任务名> bash -c '<你的脚本> && xaihi trigger <名字>'
+② N 分钟后 —— 定时唤醒：
+   systemd-run --user --on-active=Nmin xaihi trigger <名字>`
 
 func runHookAdd(_ context.Context, args map[string]any, env *Env) (any, error) {
 	name := strings.TrimSpace(str(args, "name"))
@@ -824,45 +843,85 @@ func runHookAdd(_ context.Context, args map[string]any, env *Env) (any, error) {
 	if mode == "" {
 		mode = hook.ModeSpeak
 	}
+	// once=1 → transient 一次性（默认 48h 过期）；class=standing → 常驻
+	once := false
+	if v, ok := args["once"].(bool); ok {
+		once = v
+	}
+	class := strings.TrimSpace(str(args, "class"))
 	d := hook.Def{
 		Name: name, Prompt: prompt, Mode: mode,
 		QuotaPerDay: intArg(args, "quota", 0),
 		CooldownS:   intArg(args, "cooldown", 0),
 		ConvID:      env.ConvID, // 绑到当前会话：在哪儿交代的，就在哪儿回话
+		Once:        once,
+		Class:       class,
 	}
-	if err := hook.Write(hookDir(), d); err != nil {
+	if once && class == "" {
+		d.Class = hook.ClassTransient
+	}
+	if once {
+		d.TTLH = int(intArg(args, "ttl", 0))
+	}
+	m, err := hookManager()
+	if err != nil {
+		return "✗ " + err.Error(), nil
+	}
+	if err := m.Add(d); err != nil {
 		return "✗ " + err.Error(), nil
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "已注册钩子 %s（%s，配额 %d/天，冷却 %ds）", d.Name, d.Mode,
-		d.QuotaOrDefault(), d.CooldownOrDefault())
-	if d.ConvID > 0 {
-		b.WriteString(fmt.Sprintf("，触发时写回会话 #%d", d.ConvID))
+	fmt.Fprintf(&b, "已注册钩子 %s（%s，配额 %d/天，冷却 %ds，%s", d.Name, d.Mode,
+		d.QuotaOrDefault(), d.CooldownOrDefault(), d.ClassOr())
+	if d.Once {
+		b.WriteString("· once")
 	}
-	b.WriteString("\n它不会立刻执行 —— 由外部事件触发（cron / 脚本 / 观察器）。5 秒内生效。")
+	if d.ExpiresAt != "" {
+		b.WriteString("· 到期 " + d.ExpiresAt)
+	}
+	b.WriteString("）")
+	if d.ConvID > 0 {
+		b.WriteString(fmt.Sprintf("\n绑定会话 #%d —— 触发时写回这里", d.ConvID))
+	}
+	b.WriteString("\n" + hookChainHint)
 	return b.String(), nil
 }
 
 func runHookList(_ context.Context, _ map[string]any, _ *Env) (any, error) {
-	defs, _ := hook.LoadDir(hookDir())
+	m, err := hookManager()
+	if err != nil {
+		return "✗ " + err.Error(), nil
+	}
+	defs := m.List()
 	if len(defs) == 0 {
 		return "（还没有钩子）", nil
 	}
 	var b strings.Builder
 	for _, d := range defs {
-		fmt.Fprintf(&b, "- %s  %s  配额 %d/天  冷却 %ds  会话 %s\n    %s\n",
+		life := string(d.ClassOr())
+		if d.Once {
+			life += "·once"
+		}
+		if d.ExpiresAt != "" {
+			life += "·到期 " + d.ExpiresAt
+		}
+		fmt.Fprintf(&b, "- %s  %s  配额 %d/天  冷却 %ds  会话 %s  [%s]（已触发 %d 次）\n    %s\n",
 			d.Name, d.Mode, d.QuotaOrDefault(), d.CooldownOrDefault(),
-			convText(d.ConvID), oneLineTxt(d.Prompt))
+			convText(d.ConvID), life, d.FiredCount, oneLineTxt(d.Prompt))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 func runHookRemove(_ context.Context, args map[string]any, _ *Env) (any, error) {
 	name := strings.TrimSpace(str(args, "name"))
-	if err := hook.Remove(hookDir(), name); err != nil {
+	m, err := hookManager()
+	if err != nil {
 		return "✗ " + err.Error(), nil
 	}
-	return "已删除钩子 " + name + "（5 秒内生效）", nil
+	if err := m.Remove(name); err != nil {
+		return "✗ " + err.Error(), nil
+	}
+	return "已删除钩子 " + name, nil
 }
 
 func convText(id int64) string {

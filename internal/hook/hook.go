@@ -6,22 +6,29 @@
 //
 //	查配额 → 查冷却 → 组装上下文 → 在一个固定会话里跑一轮
 //
-// 钩子定义放文件（可读、可 git、agent 自己能写）：~/.data/xaihi/hooks/<名字>.json
+// 典型接法（2026-12 的教训：钩子不会自己响，需要有人去敲）：
 //
-//	{"name":"game-exit","mode":"speak","prompt":"我从游戏退出来了…",
-//	 "quota_per_day":10,"cooldown_s":3}
+//	跟在脚本后面 —— 跑完叫醒自己：
+//	  systemd-run --user --unit=<任务> bash -c '<脚本> && xaihi trigger <名字>'
+//	N 分钟后 —— 定时唤醒：
+//	  systemd-run --user --on-active=Nmin xaihi trigger <名字>
 //
-// 防失控只靠配额：每次触发扣一次，用完当天不再响应。不做"深度"限制 ——
-// 配额已经是硬上限，链条再长也会自己停。
+// 定义存 xaihi.db 的 hooks 表（此前是目录散文件，agent 用 bash 绕过工具手写
+// 曾把一个已删除的会话 id 抄进去 —— 见 docs/AUDIT.md 的 hook 事故）。
+// 文件通道已关闭，注册只走 hook_add / xaihi hook add。
+//
+// 生命周期是类别不是倒计时：
+//
+//	standing  常驻：外部脚本长期按名字引用（weekly-report 的 timer），无 TTL
+//	transient agent 给自己排的唤醒：默认 once + 48h，触发即归档、到期未触发即亡
+//
+// 防失控靠三层：配额（每天）→ 冷却（秒级）→ 生命周期（once/ttl，钩子不会赖着不走）。
 package hook
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -40,7 +47,7 @@ const (
 	ModeSilent = "silent"
 )
 
-// Def 是一个钩子的定义（只有"叫什么、说什么、限几次"，没有"什么时候"）
+// Def 是一个钩子的定义 + 生命周期。
 type Def struct {
 	Name        string `json:"name"`
 	Mode        string `json:"mode"`
@@ -50,6 +57,19 @@ type Def struct {
 	// ConvID：钩子属于哪个会话（在哪儿交代的事，就在哪儿回话）。
 	// 0 = 收件箱（没有绑定的会话，比如 CLI 建的）。
 	ConvID int64 `json:"conv_id,omitempty"`
+	// 生命周期
+	Class         string `json:"class,omitempty"` // standing | transient（空 = transient）
+	Once          bool   `json:"once,omitempty"`  // 触发一次后归档（transient 专用）
+	TTLH          int    `json:"ttl_h,omitempty"` // 多少小时内没触发就归档；0 = transient 按 48h
+	CreatedAt     string `json:"created_at,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	FiredAt       string `json:"fired_at,omitempty"`
+	FiredDay      string `json:"-"` // 配额计数所在的天（跨天清零）
+	FiredDayCount int    `json:"-"`
+	FiredCount    int    `json:"fired_count,omitempty"`
+	Status        string `json:"status,omitempty"`
+	CreatedBy     string `json:"created_by,omitempty"`
 }
 
 // QuotaOrDefault / CooldownOrDefault：给 CLI 展示用（0 表示默认）
@@ -70,110 +90,141 @@ func (d Def) cooldown() time.Duration {
 	return DefaultCooldown
 }
 
+// ClassOr：入库时把"空值 = 约定默认"显式化（空 = transient）。
+// 展示层（工具/CLI）也用它，所以导出。
+func (d Def) ClassOr() string {
+	if d.Class == ClassStanding || d.Class == ClassTransient {
+		return d.Class
+	}
+	return ClassTransient
+}
+
+func (d Def) status() string {
+	if d.Status == StatusArchived || d.Status == StatusExpired {
+		return d.Status
+	}
+	return StatusActive
+}
+
+func (d Def) expiresAt() string {
+	if d.ClassOr() == ClassStanding || d.ExpiresAt != "" {
+		return d.ExpiresAt
+	}
+	ttl := d.TTLH
+	if ttl <= 0 {
+		ttl = DefaultTTLH
+	}
+	return time.Now().Add(time.Duration(ttl) * time.Hour).Format(time.RFC3339)
+}
+
 // Run 由调用方注入：真正"叫醒一轮 agent"的动作。
 type Run func(ctx context.Context, d Def, text string) error
 
-// Manager 管所有钩子：加载、配额、冷却、分发。
-type Manager struct {
-	Dir string
-	Run Run
+// Notify 到期未触发的提醒（链路可能断了，得让人知道）——由调用方接收件箱。
+type Notify func(text string)
 
-	mu         sync.Mutex
-	defs       map[string]Def
-	counts     map[string]int
-	day        string
-	lastAt     map[string]time.Time
+// Manager 管所有钩子：加载、配额、冷却、分发、生命周期。
+type Manager struct {
+	Run    Run
+	Notify Notify
+
+	mu     sync.Mutex
+	db     *backend
+	defs   map[string]Def
+	lastAt map[string]time.Time
+	dir    string // 旧文件迁移用（hooks.imported/ 的来源）
+
+	cdOverride time.Duration // 冷却覆盖：0 = 用钩子自己的值（测试/批处理用）
 	onErr      func(hook string, err error)
 	onReloadFn func(names []string)
-	fp         string // 上次 Load 时的目录指纹
 }
 
-func New(dir string, run Run) *Manager {
-	return &Manager{
-		Dir:    dir,
-		Run:    run,
-		defs:   map[string]Def{},
-		counts: map[string]int{},
-		day:    today(),
-		lastAt: map[string]time.Time{},
-	}
-}
-
-func today() string { return time.Now().Format("2006-01-02") }
-
-// Load 读目录下所有 *.json。坏文件跳过并返回警告（不能因为一个坏钩子让整个功能失效）。
-func (m *Manager) Load() []string {
-	defs := map[string]Def{}
-	var warns []string
-	des, err := os.ReadDir(m.Dir)
+// New 建管理器：打开/创建 hooks 表；表为空且旧文件还在时自动迁移。
+// 同进程内请用 Open（带缓存），避免 tools 和 web 各开一个连接。
+func New(dbPath, legacyDir string, run Run) (*Manager, error) {
+	dbh, err := openDB(dbPath)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			warns = append(warns, fmt.Sprintf("%s: %v", m.Dir, err))
-		}
-		m.mu.Lock()
-		m.defs = defs
-		m.mu.Unlock()
-		return warns
+		return nil, err
 	}
-	for _, de := range des {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
-			continue
+	b := &backend{db: dbh}
+	m := &Manager{Run: run, db: b, defs: map[string]Def{}, lastAt: map[string]time.Time{}, dir: legacyDir}
+	if imported, warns := b.migrateFiles(legacyDir); imported > 0 {
+		for _, w := range warns {
+			logWarn("钩子迁移：%s", w)
 		}
-		b, err := os.ReadFile(filepath.Join(m.Dir, de.Name()))
-		if err != nil {
-			warns = append(warns, de.Name()+": "+err.Error())
-			continue
+		logWarn("钩子迁移：导入 %d 个（旧文件已挪到 %s.imported/）", imported, legacyDir)
+	}
+	if warns := m.Load(); len(warns) > 0 {
+		for _, w := range warns {
+			logWarn("钩子装载：%s", w)
 		}
-		var d Def
-		if err := json.Unmarshal(b, &d); err != nil {
-			warns = append(warns, de.Name()+": "+err.Error())
-			continue
+	}
+	return m, nil
+}
+
+var (
+	openMu sync.Mutex
+	opened = map[string]*Manager{}
+)
+
+// Open 同进程单例：web 装配、agent 工具、CLI 共用一个 Manager，
+// 避免各开一个 sqlite 连接各持一份 defs 缓存。
+// run 可为 nil（CLI 只做 add/list/rm，不触发）；web 拿到后用 SetRun 补上。
+func Open(dbPath, legacyDir string, run Run) (*Manager, error) {
+	openMu.Lock()
+	defer openMu.Unlock()
+	if m, ok := opened[dbPath]; ok {
+		if run != nil && m.Run == nil {
+			m.Run = run
 		}
-		if strings.TrimSpace(d.Name) == "" || strings.TrimSpace(d.Prompt) == "" {
-			warns = append(warns, de.Name()+": 缺 name 或 prompt")
-			continue
+		return m, nil
+	}
+	m, err := New(dbPath, legacyDir, run)
+	if err != nil {
+		return nil, err
+	}
+	opened[dbPath] = m
+	return m, nil
+}
+
+// SetCooldownOverride：把冷却统一改成指定值（0 = 恢复按钩子自己的配置）。
+// 测试里触发是背靠背的，3 秒默认冷却会把测试卡死；批处理场景也用得上。
+func (m *Manager) SetCooldownOverride(d time.Duration) { m.cdOverride = d }
+
+// SetRun / SetNotify：web 装配时补回调（Open 可能先被 tools/CLI 拿到）。
+func (m *Manager) SetRun(f Run)                           { m.Run = f }
+func (m *Manager) SetNotify(f Notify)                     { m.Notify = f }
+func (m *Manager) OnError(f func(hook string, err error)) { m.onErr = f }
+func (m *Manager) OnReload(f func(names []string))        { m.onReloadFn = f }
+
+// Load 从表里重读 active 钩子。返回需要暴露的警告
+// （含"绑定的会话已不存在"——引用腐烂在这里显性化，而不是触发时静默回落）。
+func (m *Manager) Load() []string {
+	defs, err := m.db.list()
+	var warns []string
+	if err != nil {
+		warns = append(warns, "读钩子表: "+err.Error())
+	}
+	for _, d := range defs {
+		if d.ConvID > 0 && !m.db.convExists(d.ConvID) {
+			warns = append(warns, fmt.Sprintf("%s: 绑定的会话 %d 已不存在，触发时将落到收件箱", d.Name, d.ConvID))
 		}
-		if d.Mode == "" {
-			d.Mode = ModeSpeak
-		}
-		defs[d.Name] = d
 	}
 	m.mu.Lock()
-	m.defs = defs
-	m.fp = m.fingerprint()
+	m.defs = map[string]Def{}
+	for _, d := range defs {
+		m.defs[d.Name] = d
+	}
 	m.mu.Unlock()
 	return warns
 }
 
-// fingerprint 是目录的"内容指纹"：文件名 + mtime + size。
-// 只 stat 目录不够 —— 改已有文件的内容时目录 mtime 不变。
-func (m *Manager) fingerprint() string {
-	des, err := os.ReadDir(m.Dir)
-	if err != nil {
-		return ""
-	}
-	var b strings.Builder
-	for _, de := range des {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
-			continue
-		}
-		info, err := de.Info()
-		if err != nil {
-			continue
-		}
-		fmt.Fprintf(&b, "%s:%d:%d;", de.Name(), info.ModTime().UnixNano(), info.Size())
-	}
-	return b.String()
-}
-
-// WatchDir 轮询目录，变了就重读（改钩子不用重启 xaihi）。
-//
-// 这里刻意用轮询而不是 fsnotify：钩子目录就那么几个文件，5 秒 stat 一次
-// 的成本可以忽略，而 xaihi 现在只依赖 sqlite 一个外部包，不值得为这事加一个。
-func (m *Manager) WatchDir(ctx context.Context, interval time.Duration) {
+// Watch 周期性重读（别的进程改了钩子表——比如 CLI add——5 秒内可见）。
+func (m *Manager) Watch(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
+	last := ""
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -181,23 +232,20 @@ func (m *Manager) WatchDir(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			m.mu.Lock()
-			last := m.fp
-			m.mu.Unlock()
-			if fp := m.fingerprint(); fp != last {
-				if warns := m.Load(); len(warns) > 0 {
-					for _, w := range warns {
-						m.reportErr("load", fmt.Errorf("%s", w))
-					}
-				}
-				m.onReload()
+			v := m.db.version()
+			if v == last {
+				continue
 			}
+			last = v
+			if warns := m.Load(); len(warns) > 0 {
+				for _, w := range warns {
+					m.reportErr("load", fmt.Errorf("%s", w))
+				}
+			}
+			m.onReload()
 		}
 	}
 }
-
-// OnReload 重读后的回调（由调用方打日志：装了几个）
-func (m *Manager) OnReload(f func(names []string)) { m.onReloadFn = f }
 
 func (m *Manager) onReload() {
 	m.mu.Lock()
@@ -213,7 +261,7 @@ func (m *Manager) onReload() {
 	}
 }
 
-// Names 当前注册的钩子（排序，给 help/调试用）
+// Names 当前 active 的钩子（排序，给 help/调试用）
 func (m *Manager) Names() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -223,14 +271,6 @@ func (m *Manager) Names() []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// rollover 跨天清零配额
-func (m *Manager) rollover() {
-	if d := today(); d != m.day {
-		m.day = d
-		m.counts = map[string]int{}
-	}
 }
 
 // Has 有没有注册这个钩子（内置事件源用：没注册就安静跳过，别报错刷日志）
@@ -243,8 +283,8 @@ func (m *Manager) Has(name string) bool {
 
 // Trigger 触发一次。返回给人看的一句话（也会被写进模型上下文）。
 //
-// 三道检查，顺序不能换：存在性 → 冷却 → 配额。先查冷却是因为抖动会连续打进来，
-// 每次扣配额会把额度浪费在重复事件上。
+// 检查顺序：存在性 → 到期 → 冷却 → 配额。
+// 到期放在最前：一个已经死了的钩子不该再消耗任何检查。
 func (m *Manager) Trigger(ctx context.Context, name string, data map[string]any) (string, error) {
 	m.mu.Lock()
 	d, ok := m.defs[name]
@@ -252,29 +292,55 @@ func (m *Manager) Trigger(ctx context.Context, name string, data map[string]any)
 		m.mu.Unlock()
 		return "", fmt.Errorf("没有这个钩子：%s（可用：%s）", name, strings.Join(m.Names(), ", "))
 	}
-	m.rollover()
-	if last, seen := m.lastAt[name]; seen && time.Since(last) < d.cooldown() {
-		m.mu.Unlock()
-		return "", fmt.Errorf("太快了：%s 刚触发过（冷却 %s）", name, d.cooldown())
+	// 到期未触发的钩子：到这里才发现也归档（惰性过期；Sweep 管的是没人来触发的）
+	if d.ClassOr() == ClassTransient && d.ExpiresAt != "" {
+		if t, e := time.Parse(time.RFC3339, d.ExpiresAt); e == nil && time.Now().After(t) {
+			_ = m.db.setStatus(name, StatusExpired)
+			delete(m.defs, name)
+			m.mu.Unlock()
+			return "", fmt.Errorf("钩子 %s 已到期未触发，归档了（链路可能断了）", name)
+		}
 	}
-	if m.counts[name] >= d.quota() {
+	// 负值 = 完全跳过冷却（测试背靠背触发用）
+	cd := d.cooldown()
+	if m.cdOverride > 0 {
+		cd = m.cdOverride
+	}
+	skipCD := m.cdOverride < 0
+	if last, seen := m.lastAt[name]; seen && !skipCD && time.Since(last) < cd {
 		m.mu.Unlock()
+		return "", fmt.Errorf("太快了：%s 刚触发过（冷却 %s）", name, cd)
+	}
+	m.mu.Unlock()
+
+	used, allowed, err := m.db.bumpFired(name, d.QuotaPerDay)
+	if err != nil {
+		return "", fmt.Errorf("记配额失败：%w", err)
+	}
+	if !allowed {
 		return "", fmt.Errorf("今天 %s 已经触发满 %d 次了", name, d.quota())
 	}
-	m.counts[name]++
+	m.mu.Lock()
 	m.lastAt[name] = time.Now()
 	m.mu.Unlock()
 
 	text := BuildText(d, data)
-	used, quota := m.counts[name], d.quota()
-	// 异步叫醒：触发接口必须立刻返回（脚本里 curl 不该被模型跑几分钟卡住），
-	// 冷却检查在上面已经完成，所以抖动的第二次请求还是会在这里之前被拒。
+	// 异步叫醒：触发接口必须立刻返回（脚本里 curl 不该被模型跑几分钟卡住）。
+	// once 钩子在 Run 成功后归档 —— 用完即走，不靠谁记得打扫。
 	go func() {
 		if err := m.Run(context.Background(), d, text); err != nil {
 			m.reportErr(name, err)
+			return
+		}
+		if d.Once {
+			if err := m.db.setStatus(name, StatusArchived); err == nil {
+				m.mu.Lock()
+				delete(m.defs, name)
+				m.mu.Unlock()
+			}
 		}
 	}()
-	return fmt.Sprintf("已触发 %s（今天第 %d/%d 次）", name, used, quota), nil
+	return fmt.Sprintf("已触发 %s（今天第 %d/%d 次）", name, used, d.quota()), nil
 }
 
 // BuildText 组装给模型的那段话：**必须带触发器和数据**，
@@ -294,9 +360,6 @@ func BuildText(d Def, data map[string]any) string {
 	return b.String()
 }
 
-// OnError 触发执行失败时的回调（由调用方接日志）
-func (m *Manager) OnError(f func(hook string, err error)) { m.onErr = f }
-
 func (m *Manager) reportErr(name string, err error) {
 	m.mu.Lock()
 	f := m.onErr
@@ -308,91 +371,54 @@ func (m *Manager) reportErr(name string, err error) {
 
 // Used 某钩子今天已用次数（测试/调试用）
 func (m *Manager) Used(name string) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.rollover()
-	return m.counts[name]
+	d, ok, _ := m.db.get(name)
+	if !ok {
+		return 0
+	}
+	today := time.Now().Format("2006-01-02")
+	if d.FiredDay != today {
+		return 0
+	}
+	return d.FiredDayCount
 }
 
-// ---------- 注册（由 xaihi 维护文件，不让人/agent 手写 JSON） ----------
+// ---------- 注册（只走这里；文件通道已关闭，见包注释） ----------
 
-var reName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-
-// Validate 校验一个待注册的钩子。名字限定小写字母数字连字符 —
-// 它同时是文件名，绝不允许出现路径分隔符。
-func Validate(d Def) error {
-	if !reName.MatchString(d.Name) {
-		return fmt.Errorf("名字只能用 a-z0-9_-（最多 32 字）：%q", d.Name)
-	}
-	if strings.TrimSpace(d.Prompt) == "" {
-		return fmt.Errorf("prompt 不能为空")
-	}
-	if d.Mode == "" {
-		d.Mode = ModeSpeak
-	}
-	if d.Mode != ModeSpeak && d.Mode != ModeSilent {
-		return fmt.Errorf("mode 只能是 speak 或 silent：%q", d.Mode)
-	}
-	if d.QuotaPerDay == 0 {
-		d.QuotaPerDay = DefaultQuota
-	}
-	if d.QuotaPerDay < 1 || d.QuotaPerDay > 200 {
-		return fmt.Errorf("quota_per_day 要在 1..200：%d", d.QuotaPerDay)
-	}
-	if d.CooldownS == 0 {
-		d.CooldownS = int(DefaultCooldown / time.Second)
-	}
-	if d.CooldownS < 0 || d.CooldownS > 3600 {
-		return fmt.Errorf("cooldown_s 要在 0..3600：%d", d.CooldownS)
-	}
-	return nil
-}
-
-// Write 落盘一个钩子（xaihi 负责格式与校验；服务端 5 秒内自动重载）。
-func Write(dir string, d Def) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
+// Add 校验并入库（hook_add / xaihi hook add 都走它）。
+func (m *Manager) Add(d Def) error {
 	if err := Validate(d); err != nil {
 		return err
 	}
-	// 用固定字段顺序手写，保证 diff 干净（json.Marshal 的 map 顺序不稳定）
-	var b strings.Builder
-	fmt.Fprintf(&b, "{\n  \"name\": %q,\n  \"mode\": %q,\n  \"prompt\": %q,\n  \"quota_per_day\": %d,\n  \"cooldown_s\": %d",
-		d.Name, d.Mode, d.Prompt, d.QuotaPerDay, d.CooldownS)
-	if d.ConvID > 0 {
-		fmt.Fprintf(&b, ",\n  \"conv_id\": %d", d.ConvID)
+	if d.CreatedBy == "" {
+		d.CreatedBy = "tool"
 	}
-	b.WriteString("\n}\n")
-	tmp := filepath.Join(dir, "."+d.Name+".tmp")
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+	if err := m.db.upsert(d); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, d.Name+".json"))
+	if warns := m.Load(); len(warns) > 0 {
+		for _, w := range warns {
+			logWarn("钩子装载：%s", w)
+		}
+	}
+	m.onReload()
+	return nil
 }
 
-// Remove 删除一个钩子（文件由 xaihi 管，删也走这里）
-func Remove(dir, name string) error {
-	if !reName.MatchString(name) {
-		return fmt.Errorf("名字不合法：%q", name)
+// Remove 删除一个钩子。
+func (m *Manager) Remove(name string) error {
+	if err := m.db.remove(name); err != nil {
+		return err
 	}
-	p := filepath.Join(dir, name+".json")
-	if _, err := os.Stat(p); err != nil {
-		return fmt.Errorf("没有这个钩子：%s", name)
-	}
-	return os.Remove(p)
+	m.mu.Lock()
+	delete(m.defs, name)
+	m.mu.Unlock()
+	m.onReload()
+	return nil
 }
 
-// LoadDir 只读地列出一份定义（CLI list 用，不经过服务端）
-func LoadDir(dir string) ([]Def, []string) {
-	m := &Manager{Dir: dir, defs: map[string]Def{}}
-	for _, w := range m.Load() {
-		_ = w
-	}
-	out := make([]Def, 0, len(m.defs))
-	for _, d := range m.defs {
-		out = append(out, d)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+// List 全部 active 钩子（CLI/工具展示用，带生命周期字段）。
+func (m *Manager) List() []Def {
+	defs, _ := m.db.list()
+	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
+	return defs
 }

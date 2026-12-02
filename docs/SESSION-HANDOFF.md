@@ -42,7 +42,7 @@ sqlite3 ~/.data/xaihi/xaihi.db "select (select count(*) from conversations),(sel
 4. **kb 重构**（`~/Workspace/KnowledgeBase`）：1512 行单文件 → 12 文件 → 抽独立 module `kbapp/core`；中文检索 2-gram（词序无关）、`--category` 前缀保留、空目录提示。xaihi 用 `replace kbapp/core => ../KnowledgeBase/core` 引用它的 `entry.ParseFM`。
 5. **记忆层** `internal/memory`：按人格 profile 隔离、预算 6000 估算 token，`memory_save/supersede/forget/list`，注入 system prompt（挑选从新到旧、拼装升序以免打散 KV cache）；自动记录 source / basis，替换检查 revision 并保留旧版本。另有按人格隔离、可重建的 `internal/wiki` 及 wiki_* 工具。
 6. **观察器** `internal/watch`：`hyprctl activewindow/clients` 采样、30 秒去抖、事件进 `watch.db`（不进记忆）、窗口消失回调。
-7. **触发器** `internal/hook`：`hooks/*.json` 定义（无"什么时候"字段）、配额 10/天、冷却 3 秒、**只挂 unix socket**（`~/.data/xaihi/xaihi.sock`，TCP 上 404）、CLI 注册（`xaihi hook add/list/rm`）、5 秒热重载（目录指纹轮询）、`xaihi trigger`。
+7. **触发器** `internal/hook`：定义存 xaihi.db 的 hooks 表（2026-12 入库，散文件通道已废弃）、配额 10/天、冷却 3 秒、生命周期 standing/transient（once+TTL）、**只挂 unix socket**（`~/.data/xaihi/xaihi.sock`，TCP 上 404）、CLI 注册（`xaihi hook add/list/rm`）、5 秒轮询重读（表 version）、`xaihi trigger`、进程内清扫（once/ttl + task_steps 孤儿 + watch_events 留 14 天）
 8. **前端左栏四块**：`Xaihi/16 天 | 会话 | 归档 | 本轮`，不可选中复制；第一块是门面，没有观察会话时点它弹引导页。
 9. **改名**：module/二进制/服务/数据目录/DB/socket/环境变量(`XAIHI_*`)/文档/UI 全改。
 10. **WAL 事故已修**：改名时只 `mv` 主库、没带 `-wal/-shm`，丢了 30 条；已 checkpoint 合并回来。详见 `docs/REPAIR.md` 最后一条。

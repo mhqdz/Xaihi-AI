@@ -18,8 +18,9 @@ import (
 // ChatGPT 的定时任务也是每个任务独立会话）。
 // NewHooks 建触发器管理器并把"叫醒一轮"接到本服务上。
 // 由 main 调用（观察器也要用它触发内置事件），之后用 SetHooks 交给 Server。
-func (s *Server) NewHooks(dir string) *hook.Manager {
-	m := hook.New(dir, func(ctx context.Context, d hook.Def, text string) error {
+// dbPath = xaihi.db（钩子定义已入库）；dir = 旧 hooks/ 目录（一次性迁移的来源）。
+func (s *Server) NewHooks(dbPath, dir string) (*hook.Manager, error) {
+	m, err := hook.Open(dbPath, dir, func(ctx context.Context, d hook.Def, text string) error {
 		// 绑了会话就写回那个会话（在哪儿交代的事，就在哪儿回话）；
 		// 没绑、或者那个会话已经没了，落到收件箱。
 		conv := d.ConvID
@@ -33,12 +34,21 @@ func (s *Server) NewHooks(dir string) *hook.Manager {
 		s.runTurn(ctx, conv, text, "trigger:"+d.Name)
 		return nil
 	})
-	m.OnError(func(name string, err error) { logx.Warn("触发器 %s 执行失败: %v", name, err) })
-	for _, w := range m.Load() {
-		logx.Warn("触发器 %s", w)
+	if err != nil {
+		return nil, err
 	}
+	// 到期未触发的钩子：醒到收件箱说一声 —— 静默失败在这里变成可见失败
+	m.SetNotify(func(text string) {
+		conv, err := s.watchConv()
+		if err != nil {
+			logx.Warn("钩子到期提醒发不出去: %v", err)
+			return
+		}
+		s.runTurn(context.Background(), conv, text, "hook-expired")
+	})
+	m.OnError(func(name string, err error) { logx.Warn("触发器 %s 执行失败: %v", name, err) })
 	logx.Info("触发器已装载 %d 个：%s", len(m.Names()), strings.Join(m.Names(), ", "))
-	return m
+	return m, nil
 }
 
 // SetHooks 把管理器交给触发层（只挂在 unix socket 上，不上 TCP）

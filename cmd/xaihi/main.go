@@ -115,12 +115,42 @@ func main() {
 			logx.Warn("handoff 初始化失败: %v", err)
 		}
 		// 触发器：外部脚本调 /api/trigger，内置观察器也走同一个入口
-		hooks := s.NewHooks(config.DataPath("hooks"))
-		s.SetHooks(hooks)
+		hooks, err := s.NewHooks(config.DataPath("xaihi.db"), config.DataPath("hooks"))
+		if err != nil {
+			logx.Warn("触发器初始化失败: %v", err)
+		} else {
+			s.SetHooks(hooks)
+		}
 		hooks.OnReload(func(names []string) {
 			logx.Info("触发器已重载 %d 个：%s", len(names), strings.Join(names, ", "))
 		})
-		go hooks.WatchDir(context.Background(), 5*time.Second)
+		if hooks != nil {
+			go hooks.Watch(context.Background(), 5*time.Second)
+			// 进程内清扫：钩子的 once/ttl 生命周期 + task_steps 孤儿 + outbox 残留。
+			// 确定性 SQL，不走模型。启动先跑一遍，之后每天一次。
+			go func() {
+				ctx := context.Background()
+				if expired, err := hooks.SweepTables(); err != nil {
+					logx.Warn("清扫：%v", err)
+				} else if len(expired) > 0 {
+					logx.Info("清扫：%d 个钩子到期未触发已归档", len(expired))
+				}
+				t := time.NewTicker(24 * time.Hour)
+				defer t.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-t.C:
+						if expired, err := hooks.SweepTables(); err != nil {
+							logx.Warn("清扫：%v", err)
+						} else if len(expired) > 0 {
+							logx.Info("清扫：%d 个钩子到期未触发已归档", len(expired))
+						}
+					}
+				}
+			}()
+		}
 		// 能力缓存只在打开下拉/点刷新时更新，长期不开面板的配置会一直用很旧的数字：
 		// 启动后台补一次过期的（不阻塞启动，失败只记日志）
 		go s.WarmModelCaches(24 * time.Hour)
@@ -184,25 +214,39 @@ func main() {
 			fatal(err)
 		}
 	case "hook":
-		dir := config.DataPath("hooks")
+		// 钩子定义入库（xaihi.db），不再维护 hooks/*.json。
+		// 注册、展示、删除都走 Manager；服务进程和这里是两个连接，改完 5 秒内互相可见。
+		dbPath := config.DataPath("xaihi.db")
+		m, err := hook.Open(dbPath, config.DataPath("hooks"), nil)
+		if err != nil {
+			fatal(err)
+		}
 		sub := ""
 		if len(args) > 0 {
 			sub = args[0]
 		}
 		switch sub {
 		case "list", "":
-			defs, _ := hook.LoadDir(dir)
+			defs := m.List()
 			if len(defs) == 0 {
 				fmt.Println("（还没有钩子）")
 				return
 			}
 			for _, d := range defs {
-				fmt.Printf("%-16s %-7s 配额 %d/天  冷却 %ds  %s\n",
-					d.Name, d.Mode, d.QuotaOrDefault(), d.CooldownOrDefault(), oneLine(d.Prompt))
+				life := d.ClassOr()
+				if d.Once {
+					life += "·once"
+				}
+				if d.ExpiresAt != "" {
+					life += "·到期 " + d.ExpiresAt
+				}
+				fmt.Printf("%-16s %-7s 配额 %d/天  冷却 %ds  会话 %s  [%s]（已触发 %d）\n  %s\n",
+					d.Name, d.Mode, d.QuotaOrDefault(), d.CooldownOrDefault(),
+					hookConv(d.ConvID), life, d.FiredCount, oneLine(d.Prompt))
 			}
 		case "add":
 			if len(args) < 2 {
-				fatal(fmt.Errorf("用法: xaihi hook add <名字> --prompt \"…\" [--mode speak|silent] [--quota 10] [--cooldown 3]"))
+				fatal(fmt.Errorf("用法: xaihi hook add <名字> --prompt [..] [--mode speak|silent] [--quota 10] [--cooldown 3] [--once] [--ttl 48] [--class standing]"))
 			}
 			name := args[1]
 			d := hook.Def{Name: name, Mode: "speak"}
@@ -226,20 +270,34 @@ func main() {
 				case "--cooldown":
 					fmt.Sscanf(val(""), "%d", &d.CooldownS)
 					i++
+				case "--ttl":
+					fmt.Sscanf(val(""), "%d", &d.TTLH)
+					i++
+				case "--class":
+					d.Class = val("")
+					i++
+				case "--once":
+					d.Once = true
 				}
 			}
-			if err := hook.Write(dir, d); err != nil {
+			if err := m.Add(d); err != nil {
 				fatal(err)
 			}
-			fmt.Printf("已写入钩子 %s（%s，配额 %d/天）—— 5 秒内自动生效\n", d.Name, d.Mode, d.QuotaOrDefault())
+			fmt.Printf("已注册钩子 %s（%s，配额 %d/天，%s）\n", d.Name, d.Mode, d.QuotaOrDefault(), d.ClassOr())
+			if d.ConvID > 0 {
+				fmt.Printf("绑定会话 #%d\n", d.ConvID)
+			}
+			fmt.Println("钩子不会自己响。两种接法：")
+			fmt.Printf("  跟在脚本后：systemd-run --user --unit=<任务> bash -c '<脚本> && xaihi trigger %s'\n", d.Name)
+			fmt.Printf("  N 分钟后：  systemd-run --user --on-active=Nmin xaihi trigger %s\n", d.Name)
 		case "rm", "remove":
 			if len(args) < 2 {
 				fatal(fmt.Errorf("用法: xaihi hook rm <名字>"))
 			}
-			if err := hook.Remove(dir, args[1]); err != nil {
+			if err := m.Remove(args[1]); err != nil {
 				fatal(err)
 			}
-			fmt.Printf("已删除钩子 %s（5 秒内生效）\n", args[1])
+			fmt.Printf("已删除钩子 %s\n", args[1])
 		default:
 			fatal(fmt.Errorf("用法: xaihi hook [list | add <名字> --prompt … | rm <名字>]"))
 		}
@@ -473,3 +531,10 @@ func oneLine(s string) string {
 	}
 	return s
 }
+func hookConv(id int64) string {
+	if id <= 0 {
+		return "收件箱"
+	}
+	return "#" + fmt.Sprint(id)
+}
+

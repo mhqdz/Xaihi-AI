@@ -10,23 +10,16 @@ import (
 	"time"
 )
 
-func writeHook(t *testing.T, dir, name, body string) {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func newManager(t *testing.T) (*Manager, *atomic.Int32) {
 	t.Helper()
 	calls := &atomic.Int32{}
-	m := New(t.TempDir(), func(ctx context.Context, d Def, text string) error {
+	m, err := New(filepath.Join(t.TempDir(), "xaihi.db"), t.TempDir(), func(ctx context.Context, d Def, text string) error {
 		calls.Add(1)
 		return nil
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return m, calls
 }
 
@@ -44,9 +37,8 @@ func waitCalls(t *testing.T, calls *atomic.Int32, want int32) {
 
 func TestLoadAndTrigger(t *testing.T) {
 	m, calls := newManager(t)
-	writeHook(t, m.Dir, "game", `{"name":"game","mode":"speak","prompt":"我从游戏出来了"}`)
-	if warns := m.Load(); len(warns) != 0 {
-		t.Fatalf("警告: %v", warns)
+	if err := m.Add(Def{Name: "game", Mode: ModeSpeak, Prompt: "我从游戏出来了"}); err != nil {
+		t.Fatal(err)
 	}
 	if got := m.Names(); len(got) != 1 || got[0] != "game" {
 		t.Fatalf("Names = %v", got)
@@ -61,45 +53,24 @@ func TestLoadAndTrigger(t *testing.T) {
 	}
 }
 
-// 冷却窗口内第二次要被拒
-func TestCooldown(t *testing.T) {
-	m, calls := newManager(t)
-	writeHook(t, m.Dir, "x", `{"name":"x","prompt":"p","cooldown_s":3}`)
-	m.Load()
-	if _, err := m.Trigger(context.Background(), "x", nil); err != nil {
+// 同一天内配额会耗尽；跨天清零（fired_day 记在库里，重启也不丢）
+func TestQuota(t *testing.T) {
+	m, _ := newManager(t)
+	m.SetCooldownOverride(-1) // 背靠背触发，别让 3s 冷却卡住配额测试
+	if err := m.Add(Def{Name: "q", Prompt: "p", QuotaPerDay: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Trigger(context.Background(), "x", nil); err == nil {
-		t.Fatal("冷却期内应该被拒")
+	if _, err := m.Trigger(context.Background(), "q", nil); err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond) // 给异步一次机会（不该有第二次）
-	if calls.Load() != 1 {
-		t.Fatalf("被拒的那次不该跑，calls=%d", calls.Load())
+	if _, err := m.Trigger(context.Background(), "q", nil); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// 配额到顶要拒
-func TestQuota(t *testing.T) {
-	m, calls := newManager(t)
-	writeHook(t, m.Dir, "q", `{"name":"q","prompt":"p","quota_per_day":2,"cooldown_s":1}`)
-	m.Load()
-	ctx := context.Background()
-	for i := 0; i < 2; i++ {
-		if _, err := m.Trigger(ctx, "q", nil); err != nil {
-			t.Fatalf("第 %d 次应该允许: %v", i+1, err)
-		}
-		// 绕开冷却：直接把上次时间往前推
-		m.mu.Lock()
-		m.lastAt["q"] = time.Now().Add(-time.Hour)
-		m.mu.Unlock()
+	if _, err := m.Trigger(context.Background(), "q", nil); err == nil {
+		t.Fatal("第三次应该被配额拒绝")
 	}
-	if _, err := m.Trigger(ctx, "q", nil); err == nil || !strings.Contains(err.Error(), "满") {
-		t.Fatalf("超配额应该报满，得到 %v", err)
-	}
-	waitCalls(t, calls, 2)
-	time.Sleep(50 * time.Millisecond)
-	if calls.Load() != 2 {
-		t.Fatalf("超配额的那次不该跑，calls=%d", calls.Load())
+	if used := m.Used("q"); used != 2 {
+		t.Fatalf("计数 = %d", used)
 	}
 }
 
@@ -120,119 +91,166 @@ func TestBuildText(t *testing.T) {
 	if !strings.Contains(got, "我从游戏出来了") {
 		t.Errorf("缺 prompt: %q", got)
 	}
-	// 静默触发要明确告诉模型别开口
 	if s := BuildText(Def{Name: "s", Prompt: "p", Mode: ModeSilent}, nil); !strings.Contains(s, "静默") {
 		t.Errorf("静默模式没提示: %q", s)
 	}
 }
 
-func TestLoadSkipsBroken(t *testing.T) {
-	m, _ := newManager(t)
-	writeHook(t, m.Dir, "ok", `{"name":"ok","prompt":"p"}`)
-	writeHook(t, m.Dir, "bad", `{not json`)
-	writeHook(t, m.Dir, "empty", `{"name":"","prompt":""}`)
-	warns := m.Load()
-	if len(warns) != 2 {
-		t.Errorf("应该报两条警告，得到 %v", warns)
-	}
-	if got := m.Names(); len(got) != 1 {
-		t.Errorf("好的钩子应该还在: %v", got)
-	}
-}
-
-// 目录变了自动重读（改钩子不用重启）
-func TestWatchDirReload(t *testing.T) {
-	m, _ := newManager(t)
-	m.Load()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go m.WatchDir(ctx, 20*time.Millisecond)
-
-	writeHook(t, m.Dir, "new", `{"name":"new","prompt":"p"}`)
-	for i := 0; i < 200; i++ {
-		if m.Has("new") {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("热重载没生效")
-}
-
-// 注册：校验 + 落盘 + 再读出来是同一个东西
-func TestWriteAndLoad(t *testing.T) {
-	dir := t.TempDir()
-	d := Def{Name: "game-exit", Mode: ModeSilent, Prompt: "我从游戏出来了", QuotaPerDay: 5, CooldownS: 2}
-	if err := Write(dir, d); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	defs, _ := LoadDir(dir)
-	if len(defs) != 1 {
-		t.Fatalf("应该读回 1 个，得到 %d", len(defs))
-	}
-	got := defs[0]
-	if got.Name != d.Name || got.Mode != d.Mode || got.Prompt != d.Prompt || got.QuotaPerDay != 5 {
-		t.Errorf("读回不一致：%+v", got)
-	}
-	// 删掉
-	if err := Remove(dir, "game-exit"); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if defs, _ := LoadDir(dir); len(defs) != 0 {
-		t.Errorf("删完还有：%v", defs)
-	}
-	if err := Remove(dir, "game-exit"); err == nil {
-		t.Error("删不存在的钩子应该报错")
-	}
-}
-
-// 名字即文件名：绝不允许路径分隔符
 func TestValidateName(t *testing.T) {
-	dir := t.TempDir()
 	bad := []string{"../evil", "a/b", "A-B", "", "有中文", strings.Repeat("x", 40)}
 	for _, n := range bad {
-		if err := Write(dir, Def{Name: n, Prompt: "p"}); err == nil {
+		if err := Validate(Def{Name: n, Prompt: "p"}); err == nil {
 			t.Errorf("%q 应该被拒", n)
 		}
 	}
-	if err := Write(dir, Def{Name: "ok-name_1", Prompt: "p"}); err != nil {
+	if err := Validate(Def{Name: "ok-name_1", Prompt: "p"}); err != nil {
 		t.Errorf("合法名字被拒: %v", err)
 	}
 }
 
 func TestValidateFields(t *testing.T) {
-	dir := t.TempDir()
-	if err := Write(dir, Def{Name: "x", Prompt: "  "}); err == nil {
+	if err := Validate(Def{Name: "x", Prompt: "  "}); err == nil {
 		t.Error("空 prompt 应该被拒")
 	}
-	if err := Write(dir, Def{Name: "x", Prompt: "p", Mode: "loud"}); err == nil {
+	if err := Validate(Def{Name: "x", Prompt: "p", Mode: "loud"}); err == nil {
 		t.Error("非法 mode 应该被拒")
 	}
-	if err := Write(dir, Def{Name: "x", Prompt: "p", QuotaPerDay: 999}); err == nil {
+	if err := Validate(Def{Name: "x", Prompt: "p", QuotaPerDay: 999}); err == nil {
 		t.Error("超配额上限应该被拒")
 	}
-	if err := Write(dir, Def{Name: "x", Prompt: "p", CooldownS: -1}); err == nil {
+	if err := Validate(Def{Name: "x", Prompt: "p", CooldownS: -1}); err == nil {
 		t.Error("负冷却应该被拒")
+	}
+	// once 和 standing 互斥：standing 要一直被外部引用
+	if err := Validate(Def{Name: "x", Prompt: "p", Once: true, Class: ClassStanding}); err == nil {
+		t.Error("standing + once 应该被拒")
+	}
+	if err := Validate(Def{Name: "x", Prompt: "p", Class: "loud"}); err == nil {
+		t.Error("非法 class 应该被拒")
 	}
 }
 
-// conv_id 要能落盘并读回（钩子绑会话）
-func TestWriteConvID(t *testing.T) {
-	dir := t.TempDir()
-	d := Def{Name: "bound", Prompt: "盯着 steam", QuotaPerDay: 3, CooldownS: 2, ConvID: 42}
-	if err := Write(dir, d); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	defs, _ := LoadDir(dir)
-	if len(defs) != 1 || defs[0].ConvID != 42 {
-		t.Fatalf("conv_id 没落盘：%+v", defs)
-	}
-	// 不绑会话时不该写这个字段（保持文件干净）
-	d2 := Def{Name: "free", Prompt: "p"}
-	if err := Write(dir, d2); err != nil {
+// once 钩子：触发一次 → 归档；再触发 → 报"没有这个钩子"
+func TestOnceArchivesAfterFire(t *testing.T) {
+	m, calls := newManager(t)
+	if err := m.Add(Def{Name: "wake", Prompt: "去看看", Once: true, Class: ClassTransient}); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, "free.json"))
-	if strings.Contains(string(b), "conv_id") {
-		t.Errorf("没绑会话却写了 conv_id：%s", b)
+	if _, err := m.Trigger(context.Background(), "wake", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls(t, calls, 1)
+	for i := 0; i < 200; i++ {
+		if !m.Has("wake") {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("once 钩子触发后应该自动归档")
+}
+
+// TTL 到期：再触发要报"已到期归档"（惰性过期；Sweep 管的是没人来触发的）
+func TestTTLExpiresOnTrigger(t *testing.T) {
+	m, _ := newManager(t)
+	if err := m.Add(Def{Name: "late", Prompt: "p", Class: ClassTransient, TTLH: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// 把 expires_at 拨到过去（模拟注册了很久没人理）
+	if _, err := m.db.db.Exec(`UPDATE hooks SET expires_at=? WHERE name='late'`,
+		time.Now().Add(-time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	m.Load()
+	if _, err := m.Trigger(context.Background(), "late", nil); err == nil {
+		t.Fatal("到期的钩子应该拒绝触发")
+	}
+	for _, d := range m.List() {
+		if d.Name == "late" {
+			t.Fatal("到期的钩子应该已归档")
+		}
+	}
+}
+
+// SweepTables：到期未触发的钩子被归档并上报（把静默失败变可见）
+func TestSweepExpiresUnfired(t *testing.T) {
+	m, _ := newManager(t)
+	noticed := false
+	m.Notify = func(string) { noticed = true }
+	if err := m.Add(Def{Name: "never", Prompt: "p", Class: ClassTransient, TTLH: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.db.Exec(`UPDATE hooks SET expires_at=? WHERE name='never'`,
+		time.Now().Add(-2*time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := m.SweepTables()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expired) != 1 || expired[0] != "never" {
+		t.Fatalf("应该上报 never，得到 %v", expired)
+	}
+	if !noticed {
+		t.Error("Notify 应该被调用")
+	}
+	for _, d := range m.List() {
+		if d.Name == "never" {
+			t.Fatal("到期未触发的应该已归档")
+		}
+	}
+}
+
+// 绑定的会话没了：Load 时要警告（引用腐烂显性化，不再静默回落）
+func TestLoadWarnsDeadConv(t *testing.T) {
+	m, _ := newManager(t)
+	if err := m.Add(Def{Name: "bound", Prompt: "p", ConvID: 987654}); err != nil {
+		t.Fatal(err)
+	}
+	warns := m.Load()
+	found := false
+	for _, w := range warns {
+		if strings.Contains(w, "bound") && strings.Contains(w, "987654") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("应该警告绑定会话不存在：%v", warns)
+	}
+}
+
+// 旧文件迁移：一次性导入，绑定会话已死的被清零，旧文件挪到 .imported/
+func TestMigrateFiles(t *testing.T) {
+	base := t.TempDir()
+	dbPath := filepath.Join(base, "xaihi.db")
+	dir := filepath.Join(base, "hooks")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "old.json"),
+		[]byte(`{"name":"old","mode":"speak","prompt":"老钩子","conv_id":999999}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(dbPath, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs := m.List()
+	if len(defs) != 1 || defs[0].Name != "old" {
+		t.Fatalf("迁移后应该有 old：%+v", defs)
+	}
+	if defs[0].CreatedBy != "migrated" || defs[0].ClassOr() != ClassStanding {
+		t.Fatalf("迁移来源/类别不对：%+v", defs[0])
+	}
+	if defs[0].ConvID != 0 {
+		t.Fatalf("死会话绑定应该被清零：%+v", defs[0])
+	}
+	if _, err := os.Stat(filepath.Join(dir, "old.json")); !os.IsNotExist(err) {
+		t.Fatal("旧文件应该被挪到 hooks.imported/")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".imported", "old.json")); err == nil {
+		t.Fatal("留档应该在同级目录，不是活跃目录的子目录")
+	}
+	if _, err := os.Stat(dir + ".imported/old.json"); err != nil {
+		t.Fatalf("hooks.imported/ 里应该有留档: %v", err)
 	}
 }

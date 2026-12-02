@@ -321,12 +321,30 @@ persistent 和图像能力，不依赖前端禁用。
 分组名用中文是安全的：Go 源码 / JSON / HTTP 全是 UTF-8，也不拿它当文件名或 URL 参数。
 配置卡里不满足约束的组会**灰掉而不是隐藏** —— 让人看见"为什么不能选"。
 
-### 钩子工具（agent 自己设闹钟）
+### 钩子工具（agent 给自己排唤醒）
 
-`hook_add` / `hook_list` / `hook_rm`：和 CLI 写同一套 `hooks/*.json`，区别是入口在对话里。
+定义存 **xaihi.db 的 hooks 表**（2026-12 起，`hooks/*.json` 已废弃——文件通道被
+bash 手写绕过出过一次事故：抄旧模板把已删除的会话 id 带了进去）。
 
-- `hook_add(name, prompt, mode?, quota?, cooldown?)` 会把**当前会话 id** 写进 `conv_id`；
-- 触发时写回那个会话；会话不存在/没绑定 → 落到收件箱（观察会话）。
+`hook_add` / `hook_list` / `hook_rm`：和 CLI 操作同一张表，入口在对话里。
+
+- `hook_add(name, prompt, mode?, quota?, cooldown?, once?, ttl?, class?)`
+  会把**当前会话 id** 写进 `conv_id`；
+- 触发时写回那个会话；会话不存在/没绑定 → 落到收件箱（观察会话）；
+- 生命周期是**类别**不是倒计时：
+  - `transient`（默认）：`once` 触发一次后自动归档；`ttl` 小时内没触发也归档（默认 48h）；
+  - `standing`：常驻，无 TTL——外部脚本长期按名字引用的钩子（`--once` 和它互斥）；
+- 绑定的会话被删 → Load/触发时显式告警（不再静默回落）；
+- 到期未触发 → 归档并往收件箱发一条提醒（链路可能断了）。
+
+**钩子不会自己响。** 两种接法：
+
+```bash
+# 跟在脚本后面 —— 跑完叫醒自己
+systemd-run --user --unit=<任务名> bash -c '<你的脚本> && xaihi trigger <名字>'
+# N 分钟后 —— 定时唤醒
+systemd-run --user --on-active=Nmin xaihi trigger <名字>
+```
 
 ### 触发器：本地 socket（**不在 TCP 上**）
 

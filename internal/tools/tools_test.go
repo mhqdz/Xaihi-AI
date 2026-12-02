@@ -236,7 +236,8 @@ func TestWikiToolsEndToEnd(t *testing.T) {
 	}
 }
 
-// 钩子工具：真的落盘、绑当前会话、能被 list 读回、能删
+// 钩子工具：真的入库、绑当前会话、能被 list 读回、能删
+// （2026-12 起定义不再落散文件 —— 文件通道被手写绕过出过事故）
 func TestHookTools(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XAIHI_DATA_DIR", dir)
@@ -247,12 +248,25 @@ func TestHookTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hook_add: %v", err)
 	}
-	if s, _ := out.(string); !strings.Contains(s, "steam-guard") || !strings.Contains(s, "#77") {
+	ret, _ := out.(string)
+	if !strings.Contains(ret, "steam-guard") || !strings.Contains(ret, "#77") {
 		t.Fatalf("返回不对: %v", out)
 	}
-	defs, _ := hook.LoadDir(filepath.Join(dir, "hooks"))
+	// 返回文本必须带链式模板 —— 钩子不会自己响，得教它怎么接
+	if !strings.Contains(ret, "xaihi trigger") || !strings.Contains(ret, "systemd-run") {
+		t.Fatalf("返回缺链式模板: %v", out)
+	}
+	m, err := hook.Open(config.DataPath("xaihi.db"), config.DataPath("hooks"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs := m.List()
 	if len(defs) != 1 || defs[0].ConvID != 77 || defs[0].QuotaPerDay != 5 {
-		t.Fatalf("落盘不对: %+v", defs)
+		t.Fatalf("入库不对: %+v", defs)
+	}
+	// 确认不在文件里了（文件通道关闭）
+	if _, err := os.Stat(filepath.Join(dir, "hooks", "steam-guard.json")); !os.IsNotExist(err) {
+		t.Fatal("钩子不应该再落散文件")
 	}
 	out, _ = runHookList(context.Background(), nil, env)
 	if !strings.Contains(out.(string), "steam-guard") || !strings.Contains(out.(string), "#77") {
@@ -261,7 +275,7 @@ func TestHookTools(t *testing.T) {
 	if out, _ := runHookRemove(context.Background(), map[string]any{"name": "steam-guard"}, env); !strings.Contains(out.(string), "已删除") {
 		t.Fatalf("rm 不对: %v", out)
 	}
-	if defs, _ := hook.LoadDir(filepath.Join(dir, "hooks")); len(defs) != 0 {
+	if defs := m.List(); len(defs) != 0 {
 		t.Fatalf("删完还有: %+v", defs)
 	}
 	// 非法名字要被拒（路径穿越）
