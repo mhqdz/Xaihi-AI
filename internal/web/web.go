@@ -791,15 +791,19 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		ConvID  string `json:"conv_id"`
-		Text    string `json:"text"`
-		Profile string `json:"profile"`
+		ConvID string `json:"conv_id"`
+		Text   string `json:"text"`
+		// Images：随消息附带的图片（data:image/...;base64,...）。
+		// 允许"只有图没有文字"—— 所以下面的校验是 text 或 images 二选一。
+		Images  []string `json:"images"`
+		Profile string   `json:"profile"`
 		// ReasoningEffort：本次请求临时覆盖 profile 的默认思考强度。
 		// 不落盘 —— profile 里存的是"默认值"，界面上改的只是这一轮/这个会话。
 		ReasoningEffort string `json:"reasoning_effort"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" {
-		writeJSON(w, 400, map[string]string{"error": "需要 text"})
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil ||
+		(strings.TrimSpace(in.Text) == "" && len(in.Images) == 0) {
+		writeJSON(w, 400, map[string]string{"error": "需要 text 或 images"})
 		return
 	}
 	if _, ok := w.(http.Flusher); !ok {
@@ -890,6 +894,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			logx.Warn("chat.profile_missing name=%s conv=%s", in.Profile, in.ConvID)
 		}
 	}
+	// 图片能力守卫：profile 声明 input 里没有 image 就直接拒，
+	// 不要发给上游再让模型/服务端报一个看不懂的错。
+	if len(in.Images) > 0 && !hasImageInput(ag.Profile().Input) {
+		send("error", map[string]string{"error": "当前配置不支持图片输入（profile.input 没有 image）"})
+		return
+	}
 	ag.OnStats = func(st llm.Stats) {
 		send("usage", map[string]any{
 			"tps": st.PredictedPerSec, "completion": st.CompletionTokens,
@@ -946,14 +956,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.convMu.Unlock()
 	}()
 	start := time.Now()
-	logx.Info("chat.start conv=%s profile=%s chars=%d", convID, ag.Profile().Name, len([]rune(in.Text)))
+	logx.Info("chat.start conv=%s profile=%s chars=%d images=%d", convID, ag.Profile().Name, len([]rune(in.Text)), len(in.Images))
 	ag.OnStage = func(stage string) { send("stage", map[string]string{"stage": stage}) }
 	// 流式消息预分配到的 seq：前端可以把流式气泡挂到正确位置（不用等结束重拉）
 	ag.OnSeq = func(seq int) { send("seq", map[string]int{"seq": seq}) }
 	ag.OnToolStart = func(name, args string) {
 		send("tool_start", map[string]any{"name": name, "args": args})
 	}
-	err = ag.SendWithTools(ctx, c, in.Text,
+	err = ag.SendWithTools(ctx, c, in.Text, in.Images,
 		func(content, reasoning string) {
 			if content != "" {
 				send("delta", map[string]string{"text": content})
@@ -1000,6 +1010,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	logx.Info("chat.done conv=%s secs=%.1f ctx=%d/%d(%.0f%%) raw=%d msgs=%d summary=%v",
 		c.ID, time.Since(start).Seconds(), chars, maxChars, pct, raw, len(c.Messages), c.Summary != "")
 	send("done", map[string]any{"conv_id": c.ID, "secs": time.Since(start).Seconds()})
+}
+
+// hasImageInput：profile 的 input 列表里有没有 image
+func hasImageInput(in []string) bool {
+	for _, x := range in {
+		if x == "image" {
+			return true
+		}
+	}
+	return false
 }
 
 // 静态文件：优先 embed（P4 会填 web/dist），没有就返回占位页。

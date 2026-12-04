@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -199,4 +200,106 @@ func TestChatStreamIsIncremental(t *testing.T) {
 	if !gotEvent {
 		t.Fatal("没收到任何 SSE 事件")
 	}
+}
+
+// 用户贴图：/api/chat 要接受 images，把它挂到 user 消息上，
+// 并让上游真的收到 image_url 片段（否则模型看不到图，等于白贴）。
+func TestChatSendsUserImages(t *testing.T) {
+	var got struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"看到了\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	cfg := config.Default()
+	cfg.BaseURL = up.URL
+	cfg.Model = "fake"
+	cfg.DataDir = t.TempDir()
+	st, err := store.NewJSON(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := config.Profile{Name: "test", BaseURL: up.URL, Model: "fake", Input: []string{"text", "image"}}
+	s := New(cfg, agent.New(cfg, st, prof), st)
+
+	img := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+	body, _ := json.Marshal(map[string]any{"text": "看看这张图", "images": []string{img}})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, jsonReq("POST", "/api/chat", string(body)))
+	if rec.Code != 200 {
+		t.Fatalf("chat: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 上游收到的 user 消息应该是多模态数组，带 image_url
+	found := false
+	for _, m := range got.Messages {
+		if m.Role != "user" {
+			continue
+		}
+		if strings.Contains(string(m.Content), "image_url") && strings.Contains(string(m.Content), img) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("上游没收到图片；user 消息 = %s", dumpUserMsgs(got.Messages))
+	}
+
+	// 落盘的 user 消息也要带 images（刷新后还能看到）
+	list, _ := st.List()
+	if len(list) != 1 || len(list[0].Messages) == 0 {
+		t.Fatalf("会话没落盘: %+v", list)
+	}
+	um := list[0].Messages[0]
+	if um.Role != "user" || len(um.Images) != 1 || um.Images[0] != img {
+		t.Fatalf("user 消息的 images 没存: %+v", um)
+	}
+}
+
+// 只有图、没有文字也要能发
+func TestChatAllowsImageOnly(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"收到\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+	cfg := config.Default()
+	cfg.BaseURL = up.URL
+	cfg.Model = "fake"
+	cfg.DataDir = t.TempDir()
+	st, _ := store.NewJSON(cfg.DataDir)
+	prof := config.Profile{Name: "test", BaseURL: up.URL, Model: "fake", Input: []string{"text", "image"}}
+	s := New(cfg, agent.New(cfg, st, prof), st)
+
+	body, _ := json.Marshal(map[string]any{"images": []string{"data:image/png;base64,iVBORw0KGgo="}})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, jsonReq("POST", "/api/chat", string(body)))
+	if rec.Code != 200 {
+		t.Fatalf("只有图应该也能发: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func dumpUserMsgs(ms []struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}) string {
+	var b strings.Builder
+	for _, m := range ms {
+		if m.Role == "user" {
+			b.WriteString(string(m.Content))
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
 }

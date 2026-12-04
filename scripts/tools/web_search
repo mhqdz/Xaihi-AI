@@ -1,5 +1,5 @@
 #!/bin/bash
 set -o pipefail
-args=("search" "$AGENTD_ARG_QUERY" "-n" "${AGENTD_ARG_N:-8}")
-[ -n "$AGENTD_ARG_TIME_RANGE" ] && args+=(--range "$AGENTD_ARG_TIME_RANGE")
+args=("search" "$XAIHI_ARG_QUERY" "-n" "${XAIHI_ARG_N:-8}")
+[ -n "$XAIHI_ARG_TIME_RANGE" ] && args+=(--range "$XAIHI_ARG_TIME_RANGE")
 exec "$HOME/.local/bin/websvc" "${args[@]}"

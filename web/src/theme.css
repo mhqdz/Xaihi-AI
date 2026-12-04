@@ -169,6 +169,15 @@ body{background:var(--paper);color:var(--ink);
 .status{width:min(var(--colw,60rem),calc(100% - 2*var(--page-gutter)));margin-inline:auto;padding:0 0 .3rem;font-size:.72rem;color:var(--ink3);min-height:1.2rem}
 .composer{width:min(var(--colw,60rem),calc(100% - 2*var(--page-gutter)));margin:0 auto 1.2rem;
   border:1px solid var(--line);background:var(--panel);position:relative}
+/* 待发送的图片：缩略图一条，贴在输入框上方。x 在右上角，不遮挡预览 */
+.paste-imgs{display:flex;flex-wrap:wrap;gap:.45rem;padding:.5rem .6rem .15rem}
+.paste-imgs .pi{position:relative;display:inline-flex;border:1px solid var(--c3);background:var(--c1)}
+.paste-imgs .pi img{display:block;width:74px;height:74px;object-fit:cover}
+.paste-imgs .pi .x{position:absolute;top:-7px;right:-7px;width:18px;height:18px;line-height:16px;
+  padding:0;border:1px solid var(--c3);border-radius:50%;background:var(--c2);color:var(--ink2);
+  font-size:.72rem;cursor:pointer}
+.paste-imgs .pi .x:hover{color:var(--ink);border-color:var(--sage-d)}
+
 .composer .row1{display:flex;align-items:center;gap:.6rem;padding:.4rem .6rem;border-bottom:1px solid var(--line);font-size:.72rem;color:var(--ink3)}
 .composer .pick{position:relative;display:inline-flex;align-items:center;cursor:pointer}
 .composer .pick select{min-width:10.5rem;appearance:none;background:var(--c2);color:var(--sage-d);border:1px solid var(--c3);

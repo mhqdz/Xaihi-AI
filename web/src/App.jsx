@@ -294,6 +294,8 @@ export default function App() {
   const idxToRound = (i) => pageFrom + i
   const roundToIdx = (r) => r - pageFrom
   const [text, setText] = useState('')
+  // 待发送的图片（data URL）。粘贴进输入框即可，发出去之后清空。
+  const [pasteImgs, setPasteImgs] = useState([])
   const [busy, setBusy] = useState(false)
   const [sending, setSending] = useState(false)     // 点了发送/插话，等后端确认接上（按钮换成转圈）
   const [stopping, setStopping] = useState(false)   // 点了中止，等这一轮收尾（按钮换成转圈，不可点）
@@ -874,18 +876,46 @@ export default function App() {
     await finish('已同步')
   }
 
-  const send = async () => {
-    const t = text.trim(); if (!t || busy || sending || stopping) return
-    setSending(true)                        // 后端接上（fetch 拿到响应头）才解除
-    setText('')
-    sendText(t)
+  // 粘贴图片：只拦图片，纯文本粘贴保持浏览器默认行为
+  //（textarea 会把图片数据直接丢掉，所以必须自己在 paste 事件里取文件）。
+  const onPasteImages = (e) => {
+    const items = e.clipboardData?.items || []
+    const files = []
+    for (const it of items) {
+      if (it.kind === 'file' && /^image\//.test(it.type || '')) {
+        const f = it.getAsFile()
+        if (f) files.push(f)
+      }
+    }
+    if (!files.length) return
+    // 配置声明不收图就别让贴：否则发上去也是被后端拒（或模型看不见）
+    if (cur && cur.input && !cur.input.includes('image')) {
+      setStatus('当前配置（' + (cur.model_id || profile) + '）只收文字，换一个支持图片的配置再贴')
+      return
+    }
+    e.preventDefault()                       // 有图就不往输入框里塞文本垃圾
+    for (const f of files) {
+      if (f.size > 8 << 20) { setStatus('这张图超过 8MB，先压缩一下再贴'); continue }
+      const rd = new FileReader()
+      // 一条消息最多 4 张：再多就是"一次发一叠图"，先按最简单的方式限制住
+      rd.onload = () => setPasteImgs(list => (list.length >= 4 ? list : [...list, String(rd.result || '')]))
+      rd.readAsDataURL(f)
+    }
   }
 
-  const sendText = async (t) => {
-    if (!t || busy) return; setBusy(true); setStatus(''); setSecs(null); abortedRef.current = false
+  const send = async () => {
+    const t = text.trim(); const imgs = pasteImgs
+    if ((!t && !imgs.length) || busy || sending || stopping) return
+    setSending(true)                        // 后端接上（fetch 拿到响应头）才解除
+    setText(''); setPasteImgs([])
+    sendText(t, imgs)
+  }
+
+  const sendText = async (t, imgs = []) => {
+    if ((!t && !imgs.length) || busy) return; setBusy(true); setStatus(''); setSecs(null); abortedRef.current = false
     const ac = new AbortController()
     abortRef.current = ac
-    setMsgs(m => [...m, { role: 'user', content: t, at: now() }])
+    setMsgs(m => [...m, { role: 'user', content: t, images: imgs, at: now() }])
     scrollToBottom()   // 发送后回到最新位置
     let cur = convId
     let ended = false        // 收流后置 true：节流里没落地的 push 不许再改写缓冲
@@ -893,7 +923,7 @@ export default function App() {
     try {
       const resp = await fetch('/api/chat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conv_id: cur || '', text: t, profile,
+        body: JSON.stringify({ conv_id: cur || '', text: t, images: imgs, profile,
           reasoning_effort: effort }),
         signal: ac.signal,
       })
@@ -1292,7 +1322,19 @@ export default function App() {
               </span>
             </div>
             <i className="resizer" onMouseDown={startResize} title="拖动调整输入框高度" />
+            {pasteImgs.length ? (
+              <div className="paste-imgs">
+                {pasteImgs.map((u, i) => (
+                  <span className="pi" key={i}>
+                    <img src={u} alt="待发送的图片" />
+                    <button type="button" className="x" title="移除这张"
+                      onClick={() => setPasteImgs(list => list.filter((_, k) => k !== i))}>×</button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
             <textarea value={text} style={{ height: inputH + 'px' }} onChange={e => setText(e.target.value)}
+              onPaste={onPasteImages}
               onKeyDown={e => {
                 if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return   // Shift+Enter 换行 ✓
                 e.preventDefault()
@@ -1301,9 +1343,9 @@ export default function App() {
                 else if (text.trim()) interject()
                 else stop()
               }}
-              placeholder="输入你的问题…" />
+              placeholder="输入你的问题…（可直接粘贴图片）" />
             <div className="row3">
-              <span className="hint">Enter 发送 · Shift+Enter 换行　{convId ? '#' + convId.slice(0, 8) : '新会话'}</span>
+              <span className="hint">Enter 发送 · Shift+Enter 换行 · 可粘贴图片　{convId ? '#' + convId.slice(0, 8) : '新会话'}</span>
               {(sending || stopping) ? (
                 <button className="send loading" disabled aria-label="处理中"
                   title={stopping ? '正在中止…' : '发送中…'} />

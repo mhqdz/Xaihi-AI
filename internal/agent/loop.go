@@ -167,7 +167,10 @@ func (a *Agent) flushInterjects(c *store.Conversation) {
 }
 
 // SendWithTools 带上工具跑一轮（含多轮工具调用）。并行执行同一轮里的多个工具。
-func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text string,
+// images：用户随消息附带的图片（data URL）。挂到那条 user 消息上，
+// 进入请求时由 toWire 拼成多模态 content；之后按现有的"只保留最后一张图"
+// 规则，更早的会被剥成文字占位（压缩先不做，先跑通）。
+func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text string, images []string,
 	onDelta func(content, reasoning string), onTool func(name, args string, result any, ms int64)) error {
 	// 会话 id 作为网关要的"稳定会话"（如 x-opencode-session）：
 	// 同一个会话每轮都带同一个值，跨轮才谈得上路由与提示缓存。
@@ -175,7 +178,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 	reg := tools.ForProfile(tools.Registry(), a.profile)
 	specs := tools.SchemaJSON(reg)
 
-	c.Messages = append(c.Messages, store.Message{Role: "user", Content: text, Origin: a.MsgOrigin})
+	c.Messages = append(c.Messages, store.Message{Role: "user", Content: text, Origin: a.MsgOrigin, Images: images})
 	if c.Title == "新会话" || c.Title == "" {
 		t := strings.TrimSpace(text)
 		if r := []rune(t); len(r) > 24 {
