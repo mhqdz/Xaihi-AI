@@ -1373,49 +1373,27 @@ setMsgsOf(cur, m => [...])         // 不再写全局 msgs
 
 改动面：`streamStore.js` 重写 + `App.jsx` 的 sendText/attachStream/openConv/渲染/busy。后端不用动。
 
-### U-5 用户自己发的消息被渲染成系统提示（"（中断：…" 前缀误判）
-
-**现象**（2026-12-04，conv 1475）：用户把上游报错原文贴进输入框发出去，
-界面上显示成**灰底的系统提示**（`[No.418] （中断：upstream 400: …`），
-不是用户气泡；用户后半句"qwen4不是多模态模型吗"也被同一条吞掉。
-
-**证据**：两条消息在库里都是普通的用户消息：
-
-```
-conv_id  seq  role  origin  status  reasoning长度
-1475     418  user  user    done    0
-1475     420  user  user    done    0
-```
-
-**根因**：`internal/web/web.go` 的 `classifyMessage` 用一个"旧数据兼容"的正则
-把正文前缀当系统提示，**没有区分角色**：
-
-```go
-// web.go:535 —— 本意是兼容"加 status 列之前"把提示写在正文里的旧数据
-var legacySysNote = regexp.MustCompile(`^\s*(——)?\s*（(已达到工具轮次上限|已停止|中断|检测到连续|任务回报|任务已派发|进程中断)`)
-
-// web.go:550 —— 对所有消息生效，user 也算
-if strings.TrimSpace(m.Reasoning) == "" && legacySysNote.MatchString(m.Content) {
-    return "sysnote"
-}
-```
-
-**触发条件**：任何以「（中断 / （已停止 / （已达到工具轮次上限 / （任务回报 …」
-开头的**用户消息**（复制粘贴报错最容易踩）。
-
-**修法建议**（一行级别）：加角色判断 —— 用户说的话永远不是系统提示：
-
-```go
-if m.Role != "user" && strings.TrimSpace(m.Reasoning) == "" && legacySysNote.MatchString(m.Content) {
-```
-
-更彻底一点：这条正则是"旧数据兜底"，可以只对 `created_at` 早于加 status 列那批数据生效，
-新数据一律看 `status` / `origin`。
-
-**验证**：在输入框发一条以「（中断：测试」开头的文本 → 现在是灰底系统提示；
-修好后应显示成普通用户气泡。
 
 ## 其它（实测与说明）
+
+### 用户自己发的消息被渲染成系统提示（"（中断：…" 前缀误判）✅ 已修
+
+**现象**（2026-12-04 conv 1475）：用户把上游报错原文贴进输入框发出去，
+界面显示成**灰底系统提示**（`[No.418] （中断：upstream 400: …`），不是用户气泡。
+
+**根因**：`classifyMessage` 用一条"旧数据兼容"正则把正文前缀当系统提示，
+**不区分角色**，于是任何以「（中断 / （已停止 / （已达到工具轮次上限…」开头的
+用户消息都会被判成 `sysnote`。
+
+**修法**（2026-12-04，放弃旧数据兼容，改成写入时打标记）：
+- 三处写说明的地方（中断 / 空转 / 轮次上限）落库时带 `Origin: "system"`
+- `classifyMessage` 只认 `origin`（timer / handoff / system），**删掉正则**
+- 旧数据（前缀写在正文里、没有标记）不再特殊处理，按普通消息显示
+
+**验证**：`/api/conv/1475` 里 seq 418 / 420 的 `kind` 从 `sysnote` 变为空；
+新增用例「用户贴的中断原文不算系统提示」「无标记的同形正文不算系统提示」。
+
+
 
 ### 测试脚手架：`run2.py` 依赖库里已有的任务
 

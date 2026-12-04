@@ -22,47 +22,18 @@ func TestClassifyMessage(t *testing.T) {
 		{"正在流式", mk("assistant", "半句话", "", "running", ""), "streaming"},
 		{"有正文的中断", mk("assistant", "说到一半", "", "interrupted", ""), "interrupted"},
 		{"只有思考的中断也算 interrupted", mk("assistant", "", "想了半天", "interrupted", ""), "interrupted"},
-		{"空壳中断当系统提示", mk("assistant", "（已停止）", "", "interrupted", ""), "sysnote"},
-		{"上游报错说明当系统提示", mk("assistant", "（中断：connection reset）", "", "failed", ""), "sysnote"},
+		// 系统提示看 origin 标记，不看正文前缀（用户贴报错原文曾被误判）
+		{"空壳中断当系统提示", mk("assistant", "（已停止）", "", "interrupted", "system"), "sysnote"},
+		{"上游报错说明当系统提示", mk("assistant", "（中断：connection reset）", "", "failed", "system"), "sysnote"},
 		{"timer 来源", mk("assistant", "（任务回报）", "", "done", "timer"), "sysnote"},
 		{"handoff 来源", mk("assistant", "交接内容", "", "done", "handoff"), "sysnote"},
-		{"旧数据里的轮次上限提示", mk("assistant", "——（已达到工具轮次上限）", "", "", ""), "sysnote"},
+		// 没有标记的同形正文就是普通消息（用户自己发的、或旧数据）
+		{"用户贴的中断原文不算系统提示", mk("user", "（中断：upstream 400: …）", "", "done", "user"), ""},
+		{"无标记的同形正文不算系统提示", mk("assistant", "（已达到工具轮次上限）", "", "done", ""), ""},
 	}
 	for _, c := range cases {
 		if got := classifyMessage(c.m); got != c.want {
 			t.Errorf("%s: classifyMessage() = %q, 期望 %q", c.name, got, c.want)
-		}
-	}
-}
-
-// 旧库里的系统提示是直接写在正文里的，正则必须只认「开头的整段括号」，
-// 否则用户自己写一句“前半（已停止）”也会被当成系统提示。
-func TestLegacySysNote(t *testing.T) {
-	yes := []string{
-		"（已停止）",
-		"（中断：broken pipe）",
-		"——（已达到工具轮次上限）",
-		"（检测到连续 3 次空转）",
-		"（任务回报）",
-		"（任务已派发）",
-		"（进程中断）",
-		"   （已停止）",
-	}
-	for _, s := range yes {
-		if !legacySysNote.MatchString(s) {
-			t.Errorf("%q 应该被识别为系统提示", s)
-		}
-	}
-	no := []string{
-		"正常回答",
-		"（这是普通括号）",
-		"已停止",
-		"前半（已停止）", // 前面有正文，不是独立提示
-		"我（已停止）了", // 出现在句中
-	}
-	for _, s := range no {
-		if legacySysNote.MatchString(s) {
-			t.Errorf("%q 不该被识别为系统提示", s)
 		}
 	}
 }

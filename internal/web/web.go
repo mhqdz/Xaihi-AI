@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"sync"
 
@@ -531,9 +530,6 @@ func isShotPlaceholder(m *store.Message) bool {
 // 降到 1 轮仍超限时宁可超限，也不能把一轮切成两半（否则会出现“没有提问的工具轮”）。
 const maxPageMsgs = 400
 
-// legacySysNote 兼容旧数据：加 status 列之前，系统提示是靠这些前缀写在正文里的。
-var legacySysNote = regexp.MustCompile(`^\s*(——)?\s*（(已达到工具轮次上限|已停止|中断|检测到连续|任务回报|任务已派发|进程中断)`)
-
 // classifyMessage 给每条消息算一个派生 kind（不落库），让前端不用再猜。
 //
 //	sysnote     独立系统提示（timer / handoff / 空壳中断 / 旧数据前缀）
@@ -542,12 +538,11 @@ var legacySysNote = regexp.MustCompile(`^\s*(——)?\s*（(已达到工具轮�
 //	streaming   流式生成中
 //	""          普通消息
 func classifyMessage(m *store.Message) string {
-	if m.Origin == "timer" || m.Origin == "handoff" {
-		return "sysnote"
-	}
-	// 纯说明（“（已停止）”“（中断：…）”）不管什么状态都当系统提示：
-	// 它们不是正文，不该按“有正文的中断”渲染。
-	if strings.TrimSpace(m.Reasoning) == "" && legacySysNote.MatchString(m.Content) {
+	// 系统提示由**写入时的标记**决定，不再靠正文前缀猜：
+	// timer / handoff / system（中断、空转、轮次上限那几条说明）。
+	// 之前用正则匹配“（中断：…”，用户把报错原文贴进来时会被误判成系统提示。
+	switch m.Origin {
+	case "timer", "handoff", "system":
 		return "sysnote"
 	}
 	switch m.Status {

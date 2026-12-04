@@ -358,7 +358,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 				if !errors.Is(err, context.Canceled) {
 					note = "（中断：" + err.Error() + "）"
 				}
-				c.Messages = append(c.Messages, store.Message{Role: "assistant", Content: note, Status: st})
+				c.Messages = append(c.Messages, store.Message{Role: "assistant", Content: note, Status: st, Origin: "system"})
 			}
 			if e := a.st.Save(c); e != nil { // 中断也要留住上下文（用户消息 / 已完成的工具轮次）
 				logx.Warn("中断后保存上下文失败 conv=%s: %v", c.ID, e)
@@ -391,7 +391,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 					pendingSeq = 0
 				}
 				note := "（检测到连续 3 轮调用同一个工具、同样参数，已中止以免空转。可以换个说法让我继续。）"
-				c.Messages = append(c.Messages, store.Message{Role: "assistant", Content: note})
+				c.Messages = append(c.Messages, store.Message{Role: "assistant", Content: note, Origin: "system"})
 				_ = a.st.Save(c)
 				if onDelta != nil {
 					onDelta(note, "")
@@ -466,7 +466,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 	}
 	// 轮次用尽：不能静默返回空回复 ✗ —— 补一条说明并落库
 	note := fmt.Sprintf("（已达到工具轮次上限 %d 轮，本轮没有给出最终结论。可以追问一句\"继续\"让它接着做，或到设置里调高上限。）", limit)
-	c.Messages = append(c.Messages, store.Message{Role: "assistant", Content: note})
+	c.Messages = append(c.Messages, store.Message{Role: "assistant", Content: note, Origin: "system"})
 	if err := a.st.Save(c); err != nil {
 		return err
 	}
