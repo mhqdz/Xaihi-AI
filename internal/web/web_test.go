@@ -303,3 +303,29 @@ func dumpUserMsgs(ms []struct {
 	}
 	return b.String()
 }
+
+// profile 声明只收文字时，带图请求要被明确拒绝（而不是发给上游再报难懂的错）
+func TestChatRejectsImagesForTextOnlyProfile(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("不该走到上游：文字模型收到图片请求")
+		w.WriteHeader(500)
+	}))
+	defer up.Close()
+	cfg := config.Default()
+	cfg.BaseURL = up.URL
+	cfg.Model = "fake"
+	cfg.DataDir = t.TempDir()
+	st, _ := store.NewJSON(cfg.DataDir)
+	prof := config.Profile{Name: "test", BaseURL: up.URL, Model: "fake", Input: []string{"text"}}
+	s := New(cfg, agent.New(cfg, st, prof), st)
+
+	body, _ := json.Marshal(map[string]any{"text": "看图", "images": []string{"data:image/png;base64,AA=="}})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, jsonReq("POST", "/api/chat", string(body)))
+	if rec.Code != 200 { // SSE 建立后 errors 走事件流
+		t.Fatalf("应该建流后报错: %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "不支持图片输入") {
+		t.Fatalf("应该给出清楚的错误: %s", rec.Body.String())
+	}
+}
