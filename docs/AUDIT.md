@@ -1322,6 +1322,99 @@ A 的"生成中…"气泡；有时 A 跑完还会把视野强行切回 A。
 **备注**：U-3 与 U-4 是同一个根（前端把"运行态"当全局）+ 一个（流没有会话归属），
 建议一起修，否则只修 U-3 会出现"两个会话同时往同一份 msgs 里写"的更明显错位。
 
+### U-3 / U-4 的建议改法（按会话索引运行态，而不是加守卫）
+
+守卫是**在共享状态上止血**。根因是三处全局单例把"运行态"建模成"屏幕"：
+
+```js
+const [busy, setBusy] = useState(false)      // 全局：谁在跑
+const [pendingTools, setPendingTools] = []   // 全局：谁的工具卡
+const stream = { ... }                        // 全局：谁的流式气泡（streamStore.js）
+```
+
+后端本来就是按会话组织的，所以改成"按 conv 索引"是顺着现有结构，不是新机制：
+
+```
+POST /api/chat {conv_id}             只跑这个会话
+GET  /api/conv/<id>/stream?from=0    只重放这个会话的流（重连用，已有）
+GET  /api/running                    正在跑的 id 列表（已有）
+```
+
+而且 `/api/chat` 用的是 `context.WithCancel(context.Background())`（web.go:931）——
+**浏览器断开不会杀掉这一轮**，所以"切走时 abort、回来再 attach"是安全的。
+
+改法：
+
+```js
+// streamStore.js：Map<convId, {content, reasoning, tools}>
+stream.get(conv) / stream.set(conv, v) / stream.subscribe(conv, f)
+
+// App.jsx 的 sendText：回调里一律用 cur（这条流的会话）当 key
+stream.set(cur, { ...asst })       // 不再写"当前会话"
+setMsgsOf(cur, m => [...])         // 不再写全局 msgs
+```
+
+于是"会话 1 在看、会话 2 的流进来"时，写的是 `live[2]`，界面 1 订阅的是 `live[1]`，
+**根本不会重渲染**——连"写错地方"的路径都不存在，守卫也就不需要了。
+
+配套：
+
+| 现在 | 改成 |
+|---|---|
+| `busy: boolean` | `runningConvs: Set`（发送时加入、done/stop 移除；进会话时用 `/api/running` 校准） |
+| `pendingTools: []` | 按 conv 分（或并入 `live[conv].tools`） |
+| 侧栏无提示 | `runningConvs` 里非当前会话显示一个点 |
+
+两个细节：
+
+1. **新会话的 id 要等 `meta`**：先把这条流挂到临时 key（`pending:<随机>`），`meta` 到了再迁到真实 id。
+2. **切走是否 abort**：abort + 回来 attach 省流量（`/stream` 已有，`openConv` 里已经在用）；
+   不 abort 则回来立刻是最新内容但要一直占一条连接。
+
+改动面：`streamStore.js` 重写 + `App.jsx` 的 sendText/attachStream/openConv/渲染/busy。后端不用动。
+
+### U-5 用户自己发的消息被渲染成系统提示（"（中断：…" 前缀误判）
+
+**现象**（2026-12-04，conv 1475）：用户把上游报错原文贴进输入框发出去，
+界面上显示成**灰底的系统提示**（`[No.418] （中断：upstream 400: …`），
+不是用户气泡；用户后半句"qwen4不是多模态模型吗"也被同一条吞掉。
+
+**证据**：两条消息在库里都是普通的用户消息：
+
+```
+conv_id  seq  role  origin  status  reasoning长度
+1475     418  user  user    done    0
+1475     420  user  user    done    0
+```
+
+**根因**：`internal/web/web.go` 的 `classifyMessage` 用一个"旧数据兼容"的正则
+把正文前缀当系统提示，**没有区分角色**：
+
+```go
+// web.go:535 —— 本意是兼容"加 status 列之前"把提示写在正文里的旧数据
+var legacySysNote = regexp.MustCompile(`^\s*(——)?\s*（(已达到工具轮次上限|已停止|中断|检测到连续|任务回报|任务已派发|进程中断)`)
+
+// web.go:550 —— 对所有消息生效，user 也算
+if strings.TrimSpace(m.Reasoning) == "" && legacySysNote.MatchString(m.Content) {
+    return "sysnote"
+}
+```
+
+**触发条件**：任何以「（中断 / （已停止 / （已达到工具轮次上限 / （任务回报 …」
+开头的**用户消息**（复制粘贴报错最容易踩）。
+
+**修法建议**（一行级别）：加角色判断 —— 用户说的话永远不是系统提示：
+
+```go
+if m.Role != "user" && strings.TrimSpace(m.Reasoning) == "" && legacySysNote.MatchString(m.Content) {
+```
+
+更彻底一点：这条正则是"旧数据兜底"，可以只对 `created_at` 早于加 status 列那批数据生效，
+新数据一律看 `status` / `origin`。
+
+**验证**：在输入框发一条以「（中断：测试」开头的文本 → 现在是灰底系统提示；
+修好后应显示成普通用户气泡。
+
 ## 其它（实测与说明）
 
 ### 测试脚手架：`run2.py` 依赖库里已有的任务
