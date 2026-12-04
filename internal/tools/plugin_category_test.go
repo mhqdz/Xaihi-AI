@@ -59,8 +59,15 @@ func TestToolmetaGroups(t *testing.T) {
 		t.Errorf("未知分组 Order 应该是 -1")
 	}
 	// needs 按分组判断
-	if !toolmeta.NeedsPersistentTool("hook_add") || toolmeta.NeedsPersistentTool("bash") {
+	// hook_* 已移到「会话」组：钩子管"什么时候叫醒我"，不该被持久化开关挡住
+	if toolmeta.NeedsPersistentTool("hook_add") {
+		t.Error("hook_add 不该再要求持久化开关")
+	}
+	if !toolmeta.NeedsPersistentTool("journal_write") || toolmeta.NeedsPersistentTool("bash") {
 		t.Error("NeedsPersistentTool 判断错")
+	}
+	if toolmeta.Category("hook_add") != toolmeta.GroupChat {
+		t.Errorf("hook_add 应该在会话组，实际 %q", toolmeta.Category("hook_add"))
 	}
 	if !toolmeta.NeedsVisionTool("screenshot") || toolmeta.NeedsVisionTool("bash") {
 		t.Error("NeedsVisionTool 判断错")

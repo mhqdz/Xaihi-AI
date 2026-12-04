@@ -11,11 +11,11 @@ package toolmeta
 import "strings"
 
 const (
-	GroupChat      = "会话"  // bash / recall / spawn_task
+	GroupChat      = "会话"  // bash / recall / spawn_task / hook_*：默认常开
 	GroupKnowledge = "知识"  // kb_* / web_*
 	GroupView      = "视图"  // screenshot / view_image
 	GroupPersona   = "人格"  // memory_* / wiki_*：归属人格 profile
-	GroupPersist   = "持久化" // hook_* / journal_*：旧 persistent 配置
+	GroupPersist   = "持久化" // journal_*：旧 persistent 配置（hook_* 已移出）
 	GroupTodo      = "待办"  // todo_*：她记着"该提醒你什么"
 	GroupExt       = "扩展"  // 插件没声明分组时的兜底
 )
@@ -36,7 +36,7 @@ func Category(name string) string {
 		return GroupPersona
 	}
 	switch name {
-	case "hook_add", "hook_list", "hook_rm", "journal_write":
+	case "journal_write":
 		return GroupPersist
 	case "todo_add", "todo_list", "todo_done":
 		return GroupTodo
@@ -44,7 +44,9 @@ func Category(name string) string {
 		return GroupView
 	case "kb_search", "kb_get", "web_search", "web_fetch":
 		return GroupKnowledge
-	case "bash", "recall", "spawn_task":
+	// hook_*：钩子不再依赖「持久化会话」开关 —— 它管的是"什么时候叫醒我"，
+	// 和会话是否持久化无关（2026-12 定义入库后更是如此）。
+	case "bash", "recall", "spawn_task", "hook_add", "hook_list", "hook_rm":
 		return GroupChat
 	}
 	return GroupExt
