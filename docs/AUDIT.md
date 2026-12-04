@@ -1262,6 +1262,59 @@ select count(*) from messages where conv_id=1471 and tool_calls like '%journalct
 那是个界面决策，不是纯 bug 修复，等前端这一批一起做。
 
 
+### U-3 后台会话在跑时，新建会话发不出去（busy 是全局状态 + openConv 提前 return）
+
+**现象**（2026-12-04 实录）：会话 A 正在生成，点「新建会话」后输入并回车——
+**没有任何反应**，输入框被清空、消息不出现、也不报错。
+
+**不是后端拒绝**：请求根本没发出去（后端日志里不会有 chat.start）。
+
+**根因链**（`web/src/App.jsx`）：
+
+```
+① busy 是单个全局 state，不是按会话存的          :299
+② openConv(null) 提前 return，没复位 busy：
+      if (!id) { setMsgs([]); setTitle('新会话'); return }   :769
+③ send() 已经 setText('') 清了输入框，随后
+   sendText() 里 if (... || busy) return 静默返回            :915
+```
+
+**后端其实支持并发**：`internal/web/web.go:944` 的闸是按会话的
+（`if _, busy := s.convCancel[convID]; busy`），不同会话互不阻塞。
+`job` 也按 convID 分（`internal/web/job.go:20`），没有全局并发上限。
+
+切到**已有**会话 B 时会走 `runningNow` 判断并 `setBusy(false)`（:785-786），
+所以 B 能发；但 A 的流会继续往 B 里写（见 U-4）。
+
+**修法方向**：`busy` 改成按会话的集合（`runningConvs: Set<convId>`），
+或至少 `openConv` 时按目标会话重算；`sendText` 的判断改成"当前会话是否在跑"。
+
+**验证**：起一个长任务 → 点新建会话 → 输入回车。现在无反应；修好后应能发出，
+且两个会话各自独立收流。
+
+### U-4 不同会话的工具调用显示错位（流式缓冲与 tool 事件都没有会话绑定）
+
+**现象**：A 在后台跑工具，切到 B（或新建会话）时，**B 的正文区冒出 A 的工具卡**、
+A 的"生成中…"气泡；有时 A 跑完还会把视野强行切回 A。
+
+**根因**（`web/src/App.jsx` + `web/src/conversation/streamStore.js`）：
+
+| 位置 | 问题 |
+|---|---|
+| `streamStore.js` | `stream` 是全局单例，只有 `clear()`，没有"属于哪个会话"；A 的 delta 照样 `stream.set()`，B 渲染时显示 A 的实时气泡 |
+| `App.jsx:959` | `tool` 事件直接往当前 `msgs` append，**没有 convId 守卫**：`setMsgs(m => [...m.filter(x => !x.__live), doneAsst, {role:'tool', ...}])` |
+| `App.jsx:940` | `meta` 事件 `setConvId(cur)` 会把当前会话改成流所属的那个 |
+| `App.jsx:968` | 收流结尾 `await refresh(); if (cur) await openConv(cur)` 会**把视图切回 cur**，即使用户在看别的会话 |
+
+**修法方向**：`stream` 带上 convId；`tool` / `meta` / 收尾的 `setMsgs`、`openConv`
+都加 `if (convIdRef.current !== 该流的 conv) return`；工具卡按会话分流。
+
+**验证**：A 跑一个多工具任务，切到 B → 现在能看到 A 的工具卡出现在 B；
+修好后不应出现。
+
+**备注**：U-3 与 U-4 是同一个根（前端把"运行态"当全局）+ 一个（流没有会话归属），
+建议一起修，否则只修 U-3 会出现"两个会话同时往同一份 msgs 里写"的更明显错位。
+
 ## 其它（实测与说明）
 
 ### 测试脚手架：`run2.py` 依赖库里已有的任务
