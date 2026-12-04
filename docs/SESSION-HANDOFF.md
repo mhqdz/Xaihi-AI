@@ -54,7 +54,7 @@ sqlite3 ~/.data/xaihi/xaihi.db "select (select count(*) from conversations),(sel
   会话 profile 引用人格 profile。memory/wiki 跟人格 profile 隔离，同一人格的多个会话 profile 共享，
   不同人格不互通，只有 kb 共有。人格正文是 `personas/<name>.md`，人格配置是同名 `.json`。
 - memory/wiki 是人格工具组，人格未启用对应能力时不可用；跨会话 recall 后续只允许同人格搜索。
-- `persistent` 保留为 hook/journal/todo 等旧持久化工具的会话级开关，不再直接决定 memory/wiki。
+- `persistent` 保留为 journal/todo 等旧持久化工具的会话级开关（hook_* 已移出，归「会话」组），不再直接决定 memory/wiki。
 - **dreaming 第一阶段已完成**：人格 JSON 配 `dreamer`；会话固化 persona；`xaihi dream` 要显式
   `--since` 或 `--conv`，默认 dry-run，`--apply` 只写同人格 wiki；memory_actions 仅计划。
   详见 `docs/DREAMING.md`。前端 dreamer 错误展示、memory apply、定时 dreaming、recall 均后置。
@@ -111,7 +111,7 @@ sqlite3 ~/.data/xaihi/xaihi.db "select (select count(*) from conversations),(sel
 
 1. `config.Profile` 加 `Persistent bool \`json:"persistent,omitempty"\``
 2. `ValidateProfileWith` 校验：
-   - `tools` 含 memory_*/hook_* 且 `!Persistent` → 「这些工具需要先打开持久化会话」
+   - `tools` 含 journal_*/todo_* 且 `!Persistent` → 「这些工具需要先打开持久化会话」（hook_* 已不受限）
    - `tools` 含 image 类且 `input` 不含 `image` → 「模型不能接收图像」
 3. 前端（`web/src/components/Settings/ModelForm.jsx`、`form.jsx`）：
    - 工具列表**按分类分组**（core / memory / hook / image）

@@ -36,8 +36,8 @@ type Profile struct {
 	// Persona：引用 personas/<名字>.md（可插拔的人格）。空 = 不用人格。
 	// 多个 profile 引用同一份人格 = 同一个"她"换不同模型；记忆也就成了共同的。
 	Persona string `json:"persona,omitempty"`
-	// Persistent：持久化会话 —— 打开才允许选记忆/钩子工具，
-	// 也才把记忆注入提示词（纯执行用的 profile 不该带着她的记忆）。
+	// Persistent：旧「持久化会话」开关 —— 只影响 journal/todo 这组工具
+	// （hook_* 已移出；memory/wiki 由人格 profile 的 memory/wiki 能力决定）。
 	Persistent      bool     `json:"persistent,omitempty"`
 	Tools           []string `json:"tools"`
 	KeepMessages    int      `json:"keep_messages,omitempty"`

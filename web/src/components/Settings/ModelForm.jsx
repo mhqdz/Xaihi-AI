@@ -219,7 +219,7 @@ export default function ModelForm({ v, narrow, top }) {
         <LinkRow label="新建人格" value="" placeholder="写一份新的人格"
           onClick={() => v.openPersonaEditor('')} />
         <SwitchRow label="持久化会话"
-          hint="钩子、日记与待办等持久化工具需要它；memory/wiki 在人格编辑器中开关"
+          hint="日记与待办这类工具需要它；钩子已不依赖本开关，memory/wiki 在人格编辑器中开关"
           checked={!!editP.persistent}
           onChange={x => set('persistent', x)} />
 

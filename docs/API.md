@@ -277,7 +277,7 @@ body-only 的旧 PUT 客户端不会改变已有 memory/wiki/dreamer 配置。�
 
 ```
 profile.persona          "xaihi"（空 = 不用人格）
-profile.persistent       true（旧持久化开关：允许 hook/journal/todo 等工具）
+profile.persistent       true（旧持久化开关：只影响 journal/todo；hook_* 不依赖它）
 persona.memory           true（独立 memory 目录、memory_* 工具与注入）
 persona.wiki             true（独立 wiki 目录与 wiki_* 工具）
 ```
@@ -296,7 +296,7 @@ persistent 和图像能力，不依赖前端禁用。
 |---|---|
 | 引用不存在的人格 / 名字带路径分隔符 | 拒绝 |
 | memory_* / wiki_* 未选人格，或人格未开启对应能力 | 拒绝 |
-| hook/journal/todo 等旧持久化工具在 `persistent=false` 时 | 拒绝 |
+| journal/todo 等旧持久化工具在 `persistent=false` 时 | 拒绝（hook_* 不受此限） |
 | `persistent=true` 但没选人格 | 拒绝 |
 | `tools` 里有 image 类（screenshot/view_image）但 `input` 不含 image | 拒绝：「模型不能接收图像」 |
 
@@ -306,11 +306,11 @@ persistent 和图像能力，不依赖前端禁用。
 
 | 分组 | 内容 | 约束 |
 |---|---|---|
-| 会话 | bash / recall / spawn_task | — |
+| 会话 | bash / recall / spawn_task / hook_* | — |
 | 知识 | kb_* / web_* | — |
 | 视图 | screenshot / view_image | 要 `input` 含 image |
 | 人格 | memory_* / wiki_* | 要选人格，且人格开启 memory / wiki |
-| 持久化 | hook_* / journal_* | 要 `persistent` |
+| 持久化 | journal_* | 要 `persistent` |
 | 待办 | todo_* | 要 `persistent` |
 | 扩展 | 插件没声明分组时的兜底 | — |
 

@@ -147,9 +147,15 @@ func Registry() map[string]*Spec {
 			Params: map[string]any{
 				"name": map[string]any{"type": "string", "description": "记忆名字（memory_list 里的 name）"},
 			}, Required: []string{"name"}, Run: runMemoryForget},
-		{Name: "hook_add", Category: toolmeta.GroupChat, Description: "给她设一个「闹钟」：以后由外部事件（或定时）触发时，她会在某个会话里被叫醒。" +
-			"参数 name（小写字母数字连字符）、prompt（叫醒时看到的话）、mode（speak 说话 / silent 只做事）、" +
-			"quota（每天最多几次，默认 10）、cooldown（秒，默认 3）。不会立刻执行，只是注册。",
+		{Name: "hook_add", Category: toolmeta.GroupChat, Description: "注册一个「回调」：把一段话挂到名字上，" +
+			"等外部脚本调 `xaihi trigger <名字>` 时，她回到绑定的会话接着做。" +
+			"典型接法是放在脚本后面 —— `systemd-run --user bash -c '<脚本> && xaihi trigger <名字>'`，" +
+			"脚本跑完自动回来，不用人盯。" +
+			"它只管「什么时候回来、回来后看到什么」，不写记忆、不记日记、和持久化无关。" +
+			"参数：name（a-z0-9_-）、prompt（回来时看到的话）、mode（speak 说话 / silent 只做事）、" +
+			"quota（每天最多几次，默认 10）、cooldown（秒，默认 3）、once（触发一次后自动归档）、" +
+			"ttl（几小时没触发就归档；once 时默认 48）、class（standing 常驻 / transient 一次性）。" +
+			"不会立刻执行，只是登记。",
 			Params: map[string]any{"name": map[string]any{"type": "string"}, "prompt": map[string]any{"type": "string"},
 				"mode": map[string]any{"type": "string"}, "quota": map[string]any{"type": "integer"},
 				"cooldown": map[string]any{"type": "integer"},
@@ -159,9 +165,10 @@ func Registry() map[string]*Spec {
 			Required: []string{"name", "prompt"},
 			Run:      runHookAdd},
 		{Name: "hook_list", Category: toolmeta.GroupChat,
-			Description: "列出已注册的钩子（名字/模式/配额/冷却/属于哪个会话）", Run: runHookList},
-		{Name: "hook_rm", Category: toolmeta.GroupChat, Description: "删掉一个钩子",
-			Params: map[string]any{"name": map[string]any{"type": "string"}}, Required: []string{"name"},
+			Description: "列出已注册的钩子（名字 / 模式 / 配额 / 冷却 / 绑定会话 / 生命周期 / 已触发次数）", Run: runHookList},
+		{Name: "hook_rm", Category: toolmeta.GroupChat,
+			Description: "删掉一个钩子（之后 trigger 它会报「没有这个钩子」）",
+			Params:      map[string]any{"name": map[string]any{"type": "string"}}, Required: []string{"name"},
 			Run: runHookRemove},
 		{Name: "journal_write", Category: toolmeta.GroupPersist, Description: "写今天的日记（第一人称，记「今天发生了什么、我怎么想」）。" +
 			"一天一个文件、最多 500 字；事实性的东西用 memory_save，不要混进来。",
