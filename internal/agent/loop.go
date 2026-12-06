@@ -167,6 +167,32 @@ func (a *Agent) flushInterjects(c *store.Conversation) {
 }
 
 // SendWithTools 带上工具跑一轮（含多轮工具调用）。并行执行同一轮里的多个工具。
+// buildSystem 组装**稳定前缀**：人格 → 日记提示 → 待办 → 记忆。
+//
+// 这里的东西必须是"慢变"的 —— 系统提示位于请求最前面，KV 缓存按前缀匹配，
+// 里面只要有一个字变了，后面全部作废（实测 14 万 token 的会话因此每轮重读 75 秒）。
+// 所以**不要往这里加时间/随机值/每轮统计**：时间走 injectClock 的尾部注入。
+// clock_test.go 有一条断言盯着这件事。
+func (a *Agent) buildSystem(c *store.Conversation, memText string) string {
+	if a.profile.System == "" && c.Summary == "" && memText == "" {
+		return ""
+	}
+	sys := a.profile.System
+	if jh := a.journalHint(); jh != "" {
+		sys += "\n\n" + jh
+	}
+	if td := a.todoText(); td != "" {
+		sys += "\n\n" + td
+	}
+	if memText != "" {
+		if strings.TrimSpace(sys) != "" {
+			sys += "\n\n"
+		}
+		sys += memText
+	}
+	return a.guardSystem(sys)
+}
+
 // images：用户随消息附带的图片（data URL）。挂到那条 user 消息上，
 // 进入请求时由 toWire 拼成多模态 content；之后按现有的"只保留最后一张图"
 // 规则，更早的会被剥成文字占位（压缩先不做，先跑通）。
@@ -245,30 +271,20 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 			memText = a.mem.Render(memory.BudgetFor(a.profile.ContextWindow))
 		}
 		if a.profile.System != "" || c.Summary != "" || memText != "" {
-			sys := a.profile.System
-			// 顺序：人格 → 时间感 → 记忆 → 已知事实（越易变越靠后，KV cache 才能多命中）
-			if ct := a.clockText(c); ct != "" {
-				sys += "\n\n" + ct
-			}
-			if jh := a.journalHint(); jh != "" {
-				sys += "\n\n" + jh
-			}
-			if td := a.todoText(); td != "" {
-				sys += "\n\n" + td
-			}
-			if memText != "" {
-				if strings.TrimSpace(sys) != "" {
-					sys += "\n\n"
-				}
-				sys += memText
-			}
-			sys = a.guardSystem(sys)
+			sys := a.buildSystem(c, memText)
 			pfx := make([]llm.Message, 0, 2)
 			pfx = append(pfx, llm.Message{Role: "system", Content: sys})
 			if c.Summary != "" {
 				pfx = append(pfx, llm.Message{Role: "user", Content: "[更早对话的摘要]\n" + c.Summary})
 			}
 			msgs = append(pfx, msgs...)
+		}
+		// 时间感：作为**尾部临时消息**注入，不落库、不进系统提示。
+		// KV 缓存按前缀匹配，把每轮都变的东西放最后，前面的历史才能命中。
+		// 限流 10 分钟（DSH 的 time-context 也是这个量级）：每条注入都会多占几十 token，
+		// 密到每轮一条没有意义。
+		if cm := a.injectClock(c); cm != nil {
+			msgs = append(msgs, *cm)
 		}
 		total := 0
 		for _, m := range msgs {
@@ -937,7 +953,45 @@ func convIDOf(c *store.Conversation) int64 {
 	return n
 }
 
-// clockText：给她"时间感"（现在几点、今天在干嘛、上次聊完多久）。
+// clockInjectAt：每个会话上次注入时间感的时间。
+// 进程级（不是每次请求新建 Agent 的字段），所以放包级；多实例只有 CLI 一个进程，够用。
+// 限流的意义：注入是"临时消息"，不落库，但每条都占几十 token；
+// 每轮一条没必要，10 分钟一条足够让模型知道"过了多久"。
+const clockInjectInterval = 10 * time.Minute
+
+var (
+	clockMu sync.Mutex
+	clockAt = map[string]time.Time{}
+)
+
+// injectClock 返回要追加到请求末尾的时间消息；不到间隔就返回 nil。
+//
+// 为什么放尾部而不是系统提示：KV 缓存按**前缀**匹配，系统提示在最前面，
+// 里面只要有一个字变了，后面全部作废。实测 14 万 token 的会话因此每轮
+// 重读 75 秒（0 reused）。放最后则前面的历史全部命中，只重算这几十 token。
+//
+// 不落库：它是"发给模型看的此刻快照"，不是对话内容。落库会让历史膨胀，
+// 也会让前端多出一些不像人说的话（DSH 把它标成 snapshot 也是同样的考虑）。
+func (a *Agent) injectClock(c *store.Conversation) *llm.Message {
+	now := time.Now()
+	clockMu.Lock()
+	last, seen := clockAt[c.ID]
+	if seen && now.Sub(last) < clockInjectInterval {
+		clockMu.Unlock()
+		return nil
+	}
+	clockAt[c.ID] = now
+	clockMu.Unlock()
+	logx.Info("clock.inject conv=%s（尾部临时消息，不落库）", c.ID)
+
+	text := a.clockText(c)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return &llm.Message{Role: "user", Content: text}
+}
+
+// clockText：给她"时间感"（现在几点、今天在干嘛、上次聊完多久）。// clockText：给她"时间感"（现在几点、今天在干嘛、上次聊完多久）。
 // 读不到观察库就只给时间 —— 至少别让她不知道现在几点。
 func (a *Agent) clockText(c *store.Conversation) string {
 	now := time.Now()

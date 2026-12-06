@@ -346,6 +346,33 @@ systemd-run --user --unit=<任务名> bash -c '<你的脚本> && xaihi trigger <
 systemd-run --user --on-active=Nmin xaihi trigger <名字>
 ```
 
+#### 已知问题：CLI 注册的钩子唤醒不了发起它的会话（2026-12-04，未修）
+
+现象：脚本尾部按上文接 `xaihi trigger <名字>`，钩子确实触发了（`hooks.fired_count` +1、
+`fired_at` 有值），但发起任务的 agent 会话没有被唤醒，什么都没发生。
+
+原因：唤醒目标看 `hooks.conv_id`，而 **CLI 的 `xaihi hook add` 没有 `--conv` 参数**
+（用法只有 `--prompt --mode --quota --cooldown --once --ttl --class`），注册出来
+`conv_id = 0`。0 等于没绑定，触发只会按上文落到「观察」会话（`kind=watch`），
+不会回到发起任务的那个会话。对比：对话内的 `hook_add` 工具会把当前会话 id 写进
+`conv_id`，所以工具注册的钩子能唤醒。
+
+实测数据（`xaihi.db` 的 hooks 表）：
+```
+name=qw4-vision  conv_id=0  quota=0  cooldown=0  fired_count=1
+fired_at=2026-12-04T22:37:38  status=active
+# 同一张表里由 JSON 导入的 h3-w4a8-watch：conv_id=1445，能唤醒
+```
+
+顺带发现第二个疑点（未验证）：`xaihi hook add …` 不传 `--quota` 时表里存的是
+`quota=0`，而上文写"默认每钩子 10 次"、校验范围是 1..200。0 到底是"不限"还是
+"零配额"没有确认，二次触发时可能直接被挡。
+
+绕法（在修好之前）：
+- 任务在对话里发起时，用 `hook_add` 工具注册，不要用 CLI；
+- 或脚本只留一个标记文件，下次对话开始时自己查；
+- 不要为了这个直接 UPDATE `xaihi.db`（数据归 xaihi 维护，与 kb 的 .kbx 同一规矩）。
+
 ### 触发器：本地 socket（**不在 TCP 上**）
 
 **判断"什么时候醒"不归 agent 管。** 定时、进程出现/消失、文件变化都是确定性的，
