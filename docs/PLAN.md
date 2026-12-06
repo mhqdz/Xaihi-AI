@@ -36,13 +36,66 @@
 M1 进行中：配方 → spawn_task → 子会话 → 执行记录 → outbox → /api/wake → 任务视图。
 明确不做：资源探测/租约/排队互斥/命令白名单/外部编排插件；重启即 interrupted，人工收尾。
 
-## 四、其他待办
+## 四、主循环的扩展点重构（待做）
+
+**现状**：`SendWithTools` 是一个大循环，拼系统提示、注入记忆、压缩、执行工具、写库
+全在同一段代码里（`internal/agent/loop.go`）。加功能 = 继续往里塞内联代码。
+
+最近一次证据：时间感原本拼在系统提示里，导致 14 万 token 的会话每轮 `0 reused`、
+prefill 75 秒（conv 1475）。修法是把时间挪到尾部临时消息（`injectClock`）。
+这属于"位置错了"，但**没有一个结构来保证以后不再放错**——所以补了一条测试
+（`clock_test.go`：系统提示两次拼装必须相同、且不含时间标记）。
+
+**为什么迟早要重构**：
+
+1. 注入点分散。时间、记忆、待办、摘要、压缩阈值各自在循环里找位置，互相影响；
+2. 缓存不变量没被表达出来。"系统提示必须稳定"只写在注释里，下一个人加个
+   `[当前目录]`/`[本轮次数]` 就全废，而且没有任何东西会报错；
+3. 每个新能力都是一次"改主循环"，回归面越来越大。
+
+**目标形态（对齐 DSH 的 `agent/pre-step`，但不照搬事件溯源）**：
+
+```go
+type Hooks struct {
+    PreRequest func(*ctx, *store.Conversation) error   // 组装前：压缩、摘要、预算检查
+    PreStep    func(*ctx, *store.Conversation, *[]llm.Message) error
+                                                       // 每次模型调用前：注入时间/提醒/工具说明
+    PostTool   func(*ctx, *store.Conversation, ToolResult) error
+                                                       // 工具执行后：结果裁剪、错误分类
+}
+```
+
+三个位置分别对应现在散落在 `loop.go` 里的三段逻辑；`injectClock` 是 `PreStep` 的
+第一个住户。DSH 的对应实现可参考：
+
+```
+@deepseek-ai/dsh-time-context  → agent/pre-step 里 return {...decision,
+  messages: [...decision.messages, createUserMessage({content:[{type:'text',text}]})]}
+@deepseek-ai/dsh-compaction    → surface 替换（我们已有 surfaceCache）
+@deepseek-ai/dsh-token-meter   → 计价口径（我们已对齐）
+```
+
+**关键约束（重构时必须保持）**：
+
+- 稳定前缀 = `buildSystem()` 的产出；任何每轮会变的东西只能进 `PreStep` 的尾部消息。
+- 注入不落库（时间、提示），除非它本身就是对话内容。
+- 注入要限流，带每会话状态（DSH 用 session projection，我们用包级 map 足够）。
+
+**非目标**：不做 session 事件溯源（把消息当事件重建请求）。那是 DSH 为了回放/审计，
+我们现在的"DB 里存消息 + 每次重算 surface"已经够用，改成事件模型收益不抵风险。
+
+**第一步（最小）**：在 `SendWithTools` 里定义 `Hooks` 结构体，把
+`injectClock` / `maybeSummarize` / `buildSurface` 三处挪进去，行为不变、测试全绿；
+之后再考虑让工具或插件在 `PreStep` 里注册。
+
+
+## 五、其他待办
 - 工具说明再压缩（`recall` 649 字符 → ~200）以省上下文。
 - 归档页「恢复」图标已做；删除会话 UI 尚未提供。
 - 设置里显示"上次自动归档时间/数量"。
 - 消息重试、会话重命名。
 
-## 五、已完成但仍需沿用（部署脚本）
+## 六、已完成但仍需沿用（部署脚本）
 
 `scripts/deploy.sh` 已实现并验证（2026-10-26），部署时一律用它，不再手敲命令：
 
