@@ -538,3 +538,45 @@ func convIDFromSSE(body string) string {
 	}
 	return ""
 }
+
+// F-10：Agent 缓存指纹要覆盖人格文件（以前只看 profile JSON，改人格不生效）。
+func TestAgentCacheInvalidatesOnPersonaChange(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XAIHI_DATA_DIR", dir)
+	s, _, _ := newTestServer(t)
+
+	if err := os.MkdirAll(config.PersonasDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	personaPath := filepath.Join(config.PersonasDir(), "p.md")
+	if err := os.WriteFile(personaPath, []byte("第一版人格"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := config.Profile{Name: "pc", Model: "m", Persona: "p"}
+	a1 := s.agentFor(p)
+	if s.agentFor(p) != a1 {
+		t.Fatal("没改任何东西时不该重建 Agent")
+	}
+	if !strings.Contains(a1.Profile().System, "第一版人格") {
+		t.Fatalf("Agent 应该读到人格: %q", a1.Profile().System)
+	}
+
+	if err := os.WriteFile(personaPath, []byte("第二版人格"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a2 := s.agentFor(p)
+	if a2 == a1 {
+		t.Fatal("人格文件改了应该重建 Agent")
+	}
+	if !strings.Contains(a2.Profile().System, "第二版人格") {
+		t.Fatalf("重建后应该读到新人格: %q", a2.Profile().System)
+	}
+
+	// 服务级地址变了也要重建（profile JSON 没变，但请求目标变了）
+	old := s.cfg.BaseURL
+	s.cfg.BaseURL = old + "/other"
+	if s.agentFor(p) == a2 {
+		t.Fatal("服务 BaseURL 变了应该重建 Agent")
+	}
+	s.cfg.BaseURL = old
+}
