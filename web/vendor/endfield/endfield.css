@@ -154,29 +154,9 @@
   font-weight: 400;
 }
 
-/* Two faint patches of open, flowing contour lines: upper right, lower left.
-   Put .ef-contours on <body> and keep the two SVGs next to this file. */
-.ef-contours::before {
-  content: '';
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background: var(--ef-contour);
-  -webkit-mask:
-    url('./contours/contour-a.svg') right -9rem top -7rem / 52rem auto no-repeat,
-    url('./contours/contour-b.svg') left -6rem bottom -14rem / 40rem auto no-repeat;
-  mask:
-    url('./contours/contour-a.svg') right -9rem top -7rem / 52rem auto no-repeat,
-    url('./contours/contour-b.svg') left -6rem bottom -14rem / 40rem auto no-repeat;
-}
-
-@media (max-width: 719px) {
-  .ef-contours::before {
-    -webkit-mask: url('./contours/contour-a.svg') right -12rem top -4rem / 34rem auto no-repeat;
-    mask: url('./contours/contour-a.svg') right -12rem top -4rem / 34rem auto no-repeat;
-  }
-}
+/* 原来这里用 contours/contour-a.svg / contour-b.svg 做背景遮罩，但仓库里没有
+   这两个资源：构建时两条 warning、运行时 404，而且背景本来就是空的。
+   直接删掉（body 上的 .ef-contours 也一起删了）。 */
 
 /* ---------- 3. marks that carry meaning ---------- */
 
