@@ -108,9 +108,17 @@ func (s *Server) runChild(ctx context.Context, parent int64, profileName, card s
 	turn.MsgOrigin = "handoff"
 	turn.MaxRounds = maxRounds
 	turn.SpawnTask = nil // 子会话不能再派发任务（天然两层）
+	// 子会话报告失败时，必须让这一轮**真的失败**：以前只往 /tmp 写一个
+	// 没人读的文件，RunChild 照样返回 nil，父流程把任务标成 done 并生成成功回报。
+	var failReason string
 	turn.FailTask = func(reason, evidence string) (string, error) {
-		_ = os.WriteFile(filepath.Join(os.TempDir(), fmt.Sprintf("xaihi-child-%s.fail", c.ID)),
-			[]byte(reason+"\n"+evidence), 0o644)
+		failReason = strings.TrimSpace(reason)
+		if e := strings.TrimSpace(evidence); e != "" {
+			if failReason != "" {
+				failReason += "；"
+			}
+			failReason += e
+		}
 		return "已记录失败事实", nil
 	}
 	err := ag.SendWithTools(ctx, turn, card, nil, func(string, string) {}, func(string, string, any, int64) {})
@@ -125,6 +133,9 @@ func (s *Server) runChild(ctx context.Context, parent int64, profileName, card s
 	}
 	if err != nil {
 		return id, last, err
+	}
+	if failReason != "" {
+		return id, last, fmt.Errorf("子会话报告失败：%s", failReason)
 	}
 	return id, last, nil
 }

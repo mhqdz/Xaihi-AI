@@ -3,10 +3,15 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"xaihi/internal/agent"
 	"xaihi/internal/config"
@@ -104,4 +109,101 @@ func TestWaketokenFile(t *testing.T) {
 func toStr(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// F-3：子会话调 handoff_fail 后，任务必须真的失败，回报不能是成功文案。
+func TestHandoffFailMarksTaskFailed(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XAIHI_DATA_DIR", dir)
+	t.Setenv("XAIHI_PROFILES", filepath.Join(dir, "profiles.json"))
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		hasTool := false
+		for _, m := range body.Messages {
+			if m.Role == "tool" {
+				hasTool = true
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		if !hasTool {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"f1\",\"function\":{\"name\":\"handoff_fail\",\"arguments\":\"{\\\"reason\\\":\\\"磁盘满了\\\",\\\"evidence\\\":\\\"df 输出\\\"}\"}}]}}]}\n\n")
+		} else {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"已汇报失败\"}}]}\n\n")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	if err := config.UpsertProfile(config.Profile{Name: "9-exec", BaseURL: up.URL, Model: "m",
+		ContextWindow: 8192, Input: []string{"text"}}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewSQLite(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{DataDir: dir, BaseURL: up.URL, Model: "m"}
+	prof, _ := config.GetProfile("9-exec")
+	s := New(cfg, agent.New(cfg, st, prof), st)
+	if err := s.InitHandoff(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	tasksDir := config.DataPath("tasks.d")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recipe := `{"kind":"smoke","profile":"9-exec","max_rounds":3,"steps":[{"run":"spawn","spawn":true}]}`
+	if err := os.WriteFile(filepath.Join(tasksDir, "smoke.json"), []byte(recipe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ho.Load(); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := &store.Conversation{Title: "p"}
+	if err := st.Save(parent); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := strconv.ParseInt(parent.ID, 10, 64)
+	tid, err := s.ho.Dispatch(pid, "smoke", map[string]any{"goal": "让它失败"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	var task *store.Task
+	for {
+		task, err = st.GetTask(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Status != "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("任务一直没结束: %+v", task)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if task.Status != "failed" {
+		t.Fatalf("handoff_fail 后任务应为 failed，得到 %s（error=%q）", task.Status, task.Error)
+	}
+	if !strings.Contains(task.Error, "磁盘满了") {
+		t.Fatalf("失败原因没带出来: %q", task.Error)
+	}
+	obs, _ := st.OutboxForConv(pid, 10)
+	if len(obs) == 0 {
+		t.Fatal("没有生成任务回报")
+	}
+	if strings.Contains(obs[0].Text, "· 成功") || !strings.Contains(obs[0].Text, "失败") {
+		t.Fatalf("回报不该是成功文案: %s", obs[0].Text)
+	}
 }
