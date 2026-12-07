@@ -336,7 +336,12 @@ func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk
 			}
 		}
 	}
-	return stats, sc.Err()
+	if err := sc.Err(); err != nil {
+		return stats, err
+	}
+	// 没见到 [DONE] 就 EOF：上游发了一半就断了。以前干净 EOF 返回 nil，
+	// 上层会把这一轮当成正常完成（消息只写了一半却标 done）。
+	return stats, io.ErrUnexpectedEOF
 }
 
 // Chat 非流式（P0 的 REPL 也用流式，这个留给测试和工具阶段）。
@@ -386,6 +391,7 @@ func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk f
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
 	acc := map[int]*ToolCall{}
+	done := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "data:") {
@@ -393,6 +399,7 @@ func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk f
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
+			done = true
 			break
 		}
 		var ev struct {
@@ -455,5 +462,12 @@ func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk f
 			*calls = append(*calls, *c)
 		}
 	}
-	return stats, sc.Err()
+	if err := sc.Err(); err != nil {
+		return stats, err
+	}
+	if !done {
+		// 没见到 [DONE] 就 EOF：上游发了一半就断了，交给上层标 interrupted
+		return stats, io.ErrUnexpectedEOF
+	}
+	return stats, nil
 }

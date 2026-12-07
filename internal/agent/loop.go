@@ -431,21 +431,33 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 					results[i] = "✗ 没有这个工具：" + call.Function.Name
 					return
 				}
-				var args map[string]any
-				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
-				if args == nil {
-					args = map[string]any{}
-				}
 				t.toolStart(call.Function.Name, call.Function.Arguments)
 				t0 := time.Now()
-				res, err := spec.Run(ctx, args, &tools.Env{Messages: c.Messages, SpawnTask: t.SpawnTask, FailTask: t.FailTask,
-					Memory: a.mem, Wiki: a.wiki, ConvID: convIDOf(c)})
+				var res any
+				// 参数不是合法 JSON 时**不要执行**：以前是吞掉解析错误、用空参数把
+				// 工具跑一遍，模型看到的结果和它发的参数对不上，还会产生副作用。
+				// 现在把解析错误原样作为工具结果交回模型，让它自己改。
+				var args map[string]any
+				raw := strings.TrimSpace(call.Function.Arguments)
+				if raw == "" {
+					args = map[string]any{}
+				} else if err := json.Unmarshal([]byte(raw), &args); err != nil {
+					res = "✗ 参数不是合法 JSON：" + err.Error()
+				}
+				if res == nil {
+					if args == nil {
+						args = map[string]any{}
+					}
+					out, err := spec.Run(ctx, args, &tools.Env{Messages: c.Messages, SpawnTask: t.SpawnTask, FailTask: t.FailTask,
+						Memory: a.mem, Wiki: a.wiki, ConvID: convIDOf(c)})
+					if err != nil {
+						out = "✗ " + err.Error()
+					}
+					res = out
+				}
 				ms := time.Since(t0).Milliseconds()
 				toolMs[i] = ms
 				logx.Info("tool.run name=%s ms=%d", call.Function.Name, ms)
-				if err != nil {
-					res = "✗ " + err.Error()
-				}
 				results[i] = res
 				if onTool != nil {
 					onTool(call.Function.Name, call.Function.Arguments, res, ms)

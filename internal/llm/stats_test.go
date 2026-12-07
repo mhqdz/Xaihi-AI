@@ -3,7 +3,9 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -76,5 +78,24 @@ func TestStatsOverallOverwrite(t *testing.T) {
 	}
 	if st.CachedTokens != 0 {
 		t.Fatalf("cached 应被整体覆盖为 0，实际 %d", st.CachedTokens)
+	}
+}
+
+// F-16-2：没见到 [DONE] 就 EOF，说明上游发了一半就断了，不能当正常完成。
+func TestStreamEOFWithoutDoneIsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"半\"}}]}\n\n")
+		// 故意不发 [DONE]
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	if _, err := c.Stream(context.Background(), ChatRequest{Model: "m"}, func(Chunk) error { return nil }); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Stream 应返回 io.ErrUnexpectedEOF，得到 %v", err)
+	}
+	var calls []ToolCall
+	if _, err := c.StreamWithTools(context.Background(), ChatRequest{Model: "m"}, nil, &calls); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("StreamWithTools 应返回 io.ErrUnexpectedEOF，得到 %v", err)
 	}
 }
