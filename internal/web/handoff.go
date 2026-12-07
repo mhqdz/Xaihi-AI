@@ -99,7 +99,7 @@ func (s *Server) runTurn(ctx context.Context, conv int64, text, origin string) e
 		turn.MaxRounds = set.ToolRounds
 	}
 	err = ag.SendWithTools(turnCtx, turn, text, nil, func(string, string) {}, func(string, string, any, int64) {})
-	_ = s.st.Save(c)
+	logx.Check("会话落库", s.st.Save(c))
 	return err
 }
 
@@ -136,7 +136,7 @@ func (s *Server) runChild(ctx context.Context, parent int64, profileName, card s
 		return "已记录失败事实", nil
 	}
 	err := ag.SendWithTools(ctx, turn, card, nil, func(string, string) {}, func(string, string, any, int64) {})
-	_ = s.st.Save(c)
+	logx.Check("子会话落库", s.st.Save(c))
 	id, _ := strconv.ParseInt(c.ID, 10, 64)
 	last := ""
 	for i := len(c.Messages) - 1; i >= 0; i-- {
@@ -165,7 +165,7 @@ func (s *Server) wakeToken() string {
 	_, _ = rand.Read(buf) // 修复：os.ReadFile("/dev/urandom") 会读无限流卡死
 	tok := fmt.Sprintf("%x", buf)
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	_ = os.WriteFile(p, []byte(tok+"\n"), 0o600)
+	logx.Check("写 wake token", os.WriteFile(p, []byte(tok+"\n"), 0o600))
 	return tok
 }
 
@@ -260,7 +260,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "" || path == "/" {
 		if s.ho != nil {
-			_ = s.ho.Load() // 配方改完即生效（列表也要看到）
+			logx.Check("重载配方", s.ho.Load()) // 配方改完即生效（列表也要看到）
 		}
 		list, _ := s.hst.ListTasks()
 		recipes := []string{}

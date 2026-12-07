@@ -185,7 +185,7 @@ func (b *backend) convExists(id int64) bool {
 // version：表的变更信号（updated_at 最大值 + 行数），Watch 轮询用。
 func (b *backend) version() string {
 	var v string
-	_ = b.db.QueryRow(`SELECT COALESCE(MAX(updated_at),'') || ':' || COUNT(*) FROM hooks`).Scan(&v)
+	logCheck("读钩子版本", b.db.QueryRow(`SELECT COALESCE(MAX(updated_at),'') || ':' || COUNT(*) FROM hooks`).Scan(&v))
 	return v
 }
 
@@ -285,7 +285,7 @@ func (b *backend) migrateFiles(dir string) (imported int, warns []string) {
 		dest := dir + ".imported"
 		if err := os.MkdirAll(dest, 0o755); err == nil {
 			for _, fn := range done {
-				_ = os.Rename(filepath.Join(dir, fn), filepath.Join(dest, fn))
+				logCheck("迁移钩子文件", os.Rename(filepath.Join(dir, fn), filepath.Join(dest, fn)))
 			}
 		}
 	}

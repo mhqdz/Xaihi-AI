@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"time"
+	"xaihi/internal/logx"
 )
 
 // 交接相关表：任务、步骤、待投递消息（outbox）
@@ -202,11 +203,12 @@ func (s *SQLiteStore) SetOutboxStatus(id int64, status string) error {
 // ParentOf：父会话 id（0 = 顶层）
 func (s *SQLiteStore) ParentOf(conv int64) int64 {
 	var p int64
-	_ = s.db.QueryRow(`SELECT parent_id FROM conversations WHERE id=?`, conv).Scan(&p)
+	logx.Check("读父会话", s.db.QueryRow(`SELECT parent_id FROM conversations WHERE id=?`, conv).Scan(&p))
 	return p
 }
 
 // RestoreArchived：把归档会话恢复（outbox 投递到已归档父会话时用）
 func (s *SQLiteStore) RestoreArchived(id int64) {
-	_, _ = s.db.Exec(`UPDATE conversations SET archived=0 WHERE id=?`, id)
+	_, err := s.db.Exec(`UPDATE conversations SET archived=0 WHERE id=?`, id)
+	logx.Check("唤醒时解除归档", err)
 }

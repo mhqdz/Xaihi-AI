@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"xaihi/internal/logx"
 )
 
 type Config struct {
@@ -64,7 +65,8 @@ func DataPath(elem ...string) string {
 func Load() Config {
 	c := Default()
 	if b, err := os.ReadFile(path()); err == nil {
-		_ = json.Unmarshal(b, &c)
+		// 配置文件坏了不能静默退回默认值：那样用户会以为"设置丢了"
+		logx.Check("解析 config.json（已用默认值）", json.Unmarshal(b, &c))
 	}
 	if v := os.Getenv("XAIHI_BASE_URL"); v != "" {
 		c.BaseURL = v

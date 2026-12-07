@@ -295,7 +295,7 @@ func (m *Manager) Trigger(ctx context.Context, name string, data map[string]any)
 	// 到期未触发的钩子：到这里才发现也归档（惰性过期；Sweep 管的是没人来触发的）
 	if d.ClassOr() == ClassTransient && d.ExpiresAt != "" {
 		if t, e := time.Parse(time.RFC3339, d.ExpiresAt); e == nil && time.Now().After(t) {
-			_ = m.db.setStatus(name, StatusExpired)
+			logCheck("归档过期钩子", m.db.setStatus(name, StatusExpired))
 			delete(m.defs, name)
 			m.mu.Unlock()
 			return "", fmt.Errorf("钩子 %s 已到期未触发，归档了（链路可能断了）", name)

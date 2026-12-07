@@ -908,7 +908,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			// 落了就变成"这个会话永远 high"，下次问简单问题还得手动改回来。
 			if existing != nil && existing.Profile != profName {
 				existing.Profile = profName
-				_ = s.st.Save(existing)
+				logx.Check("记住会话 profile", s.st.Save(existing))
 			}
 		} else {
 			// 配置被改名/删除后，前端还拿着旧名字：静默回退到服务默认，但留条日志

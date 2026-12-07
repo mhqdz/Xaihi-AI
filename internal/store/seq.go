@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"xaihi/internal/logx"
 )
 
 // 会话编号：进程内互斥 + 持久化计数器（单后端进程，锁足够）。
@@ -46,6 +47,6 @@ func (s *JSONStore) NextID() string {
 	}
 	n++
 	_ = os.MkdirAll(s.Dir, 0o755)
-	_ = os.WriteFile(s.seqPath(), []byte(strconv.Itoa(n)), 0o644)
+	logx.Check("写序列号文件", os.WriteFile(s.seqPath(), []byte(strconv.Itoa(n)), 0o644))
 	return strconv.Itoa(n)
 }

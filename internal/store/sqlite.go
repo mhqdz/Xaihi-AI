@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"xaihi/internal/logx"
 
 	_ "modernc.org/sqlite"
 
@@ -384,9 +385,9 @@ func (s *SQLiteStore) FirstAt() (time.Time, error) {
 	// created_at 是 TEXT，驱动不会自动转 time.Time —— 扫成字符串再解析。
 	// 两种格式都要认：Go 侧写入的是 RFC3339，SQLite 的 datetime('now') 是空格分隔。
 	raw := ""
-	_ = s.db.QueryRow(`SELECT COALESCE(MIN(created_at),'') FROM messages`).Scan(&raw)
+	logx.Check("读最早消息时间", s.db.QueryRow(`SELECT COALESCE(MIN(created_at),'') FROM messages`).Scan(&raw))
 	if raw == "" {
-		_ = s.db.QueryRow(`SELECT COALESCE(MIN(created_at),'') FROM conversations`).Scan(&raw)
+		logx.Check("读最早会话时间", s.db.QueryRow(`SELECT COALESCE(MIN(created_at),'') FROM conversations`).Scan(&raw))
 	}
 	if raw == "" {
 		return time.Time{}, nil

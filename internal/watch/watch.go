@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"xaihi/internal/logx"
 
 	_ "modernc.org/sqlite"
 )
@@ -125,15 +126,15 @@ func (s *Store) TakeShot(max int) (bool, int, error) {
 	}
 	n, _ := res.RowsAffected()
 	var used int
-	_ = s.db.QueryRow(`SELECT shots FROM watch_quota WHERE day=?`, day).Scan(&used)
+	logx.Check("读截图配额", s.db.QueryRow(`SELECT shots FROM watch_quota WHERE day=?`, day).Scan(&used))
 	return n == 1, used, nil
 }
 
 // ShotsToday 今天已经用了多少张
 func (s *Store) ShotsToday() int {
 	var used int
-	_ = s.db.QueryRow(`SELECT shots FROM watch_quota WHERE day=?`,
-		time.Now().Format("2006-01-02")).Scan(&used)
+	logx.Check("读截图配额", s.db.QueryRow(`SELECT shots FROM watch_quota WHERE day=?`,
+		time.Now().Format("2006-01-02")).Scan(&used))
 	return used
 }
 
@@ -243,7 +244,7 @@ func (w *Watcher) tick() {
 	w.mu.Unlock()
 
 	if needSwitch {
-		_ = w.Store.Add(Event{At: time.Now(), Kind: KindSwitch, App: win.Class, Title: win.Title, PID: win.PID})
+		logx.Check("记窗口切换事件", w.Store.Add(Event{At: time.Now(), Kind: KindSwitch, App: win.Class, Title: win.Title, PID: win.PID}))
 	}
 }
 
@@ -283,7 +284,7 @@ func (w *Watcher) WatchWindows(ctx context.Context) {
 				continue
 			}
 			for _, g := range Closed(prev, cur) {
-				_ = w.Store.Add(Event{At: time.Now(), Kind: KindClose, App: g.Class, Title: g.Title, PID: g.PID})
+				logx.Check("记窗口关闭事件", w.Store.Add(Event{At: time.Now(), Kind: KindClose, App: g.Class, Title: g.Title, PID: g.PID}))
 				if w.OnClose != nil {
 					w.OnClose(g)
 				}

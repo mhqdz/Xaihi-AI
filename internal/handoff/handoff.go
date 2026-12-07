@@ -120,7 +120,7 @@ func (m *Manager) Names() []string {
 func (m *Manager) Dispatch(parent int64, kind string, card map[string]any) (int64, error) {
 	r, ok := m.Recipes[kind]
 	if !ok {
-		_ = m.Load() // 配方改完即生效（与插件一致）
+		logx.Check("重载配方", m.Load()) // 配方改完即生效（与插件一致）
 		r, ok = m.Recipes[kind]
 	}
 	if !ok {
@@ -132,7 +132,7 @@ func (m *Manager) Dispatch(parent int64, kind string, card map[string]any) (int6
 		return 0, err
 	}
 	path := filepath.Join(m.Dir, fmt.Sprintf("task-%d.json", tid))
-	_ = os.WriteFile(path, cb, 0o644)
+	logx.Check("写任务卡", os.WriteFile(path, cb, 0o644))
 	go m.run(tid, r, parent, string(cb))
 	return tid, nil
 }
@@ -159,7 +159,7 @@ func (m *Manager) run(tid int64, r Recipe, parent int64, card string) {
 		seq++
 		s.Seq = seq
 		steps = append(steps, s)
-		_ = m.st.AddStep(tid, s)
+		logx.Check("记任务步骤", m.st.AddStep(tid, s))
 	}
 
 	for _, stp := range r.Steps {
@@ -178,7 +178,7 @@ func (m *Manager) run(tid int64, r Recipe, parent int64, card string) {
 				childID, childText = cid, text
 			}
 			if cid > 0 {
-				_ = m.st.SetTaskChild(tid, cid) // 失败也要记子会话指针
+				logx.Check("记子会话指针", m.st.SetTaskChild(tid, cid)) // 失败也要记
 				childID = cid
 				st.Output = fmt.Sprintf("child #%d", cid)
 				st.Cmd = fmt.Sprintf("child #%d (%s)", cid, profile)
@@ -265,8 +265,10 @@ func (m *Manager) run(tid int64, r Recipe, parent int64, card string) {
 	}
 
 	rec := m.record(tid, r, steps, childID, childText, msg, restoreErr)
-	_, _ = m.st.CreateOutbox(parent, "handoff", rec)
-	_ = m.st.FinishTask(tid, status, msg)
+	if _, err := m.st.CreateOutbox(parent, "handoff", rec); err != nil {
+		logx.Check("写回报到 outbox", err)
+	}
+	logx.Check("写任务终态", m.st.FinishTask(tid, status, msg))
 }
 
 func (m *Manager) record(tid int64, r Recipe, steps []store.TaskStep, child int64, childText, errMsg, restoreErr string) string {
@@ -317,7 +319,7 @@ func (m *Manager) ConsumeOutbox(ctx context.Context) error {
 		if err != nil {
 			status = "failed"
 		}
-		_ = m.st.SetOutboxStatus(o.ID, status)
+		logx.Check("写 outbox 状态", m.st.SetOutboxStatus(o.ID, status))
 
 		m.mu.Lock()
 		m.busy[o.ConvID] = false
@@ -367,7 +369,7 @@ func (m *Manager) Restore(tid int64) error {
 		code, out := runCmd(context.Background(), stp.Run, 300*time.Second)
 		outs = append(outs, fmt.Sprintf("%s → exit %d：%s", stp.Run, code, trunc(out, 200)))
 	}
-	_ = m.st.FinishTask(tid, "failed", "人工收尾："+strings.Join(outs, "；"))
+	logx.Check("人工收尾写终态", m.st.FinishTask(tid, "failed", "人工收尾："+strings.Join(outs, "；")))
 	return nil
 }
 

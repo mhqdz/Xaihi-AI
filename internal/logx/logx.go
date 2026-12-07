@@ -77,3 +77,17 @@ func write(level, msg string) {
 func Info(format string, a ...any)  { write("INFO", fmt.Sprintf(format, a...)) }
 func Warn(format string, a ...any)  { write("WARN", fmt.Sprintf(format, a...)) }
 func Error(format string, a ...any) { write("ERROR", fmt.Sprintf(format, a...)) }
+
+// Check：记录一个"被忽略的错误"，但不改变控制流。
+//
+// 用在"失败了也继续跑，但不能没人知道"的地方 —— 以前这些地方写的是 `_ = xxx()`，
+// 于是数据库写失败、摘要失败、事件丢失全都悄无声息（F-19 那类问题的温床）。
+// 成功时零开销（一次 nil 判断），失败时打一条 WARN 带上下文。
+//
+// 不要用它包"预期内的失败"（比如 ALTER TABLE 的 duplicate column），
+// 那种情况调用方自己 if 判断更清楚。
+func Check(what string, err error) {
+	if err != nil {
+		Warn("%s 失败：%v", what, err)
+	}
+}

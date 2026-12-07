@@ -160,7 +160,7 @@ func (a *Agent) flushInterjects(t *Turn) {
 		n++
 	}
 	if n > 0 {
-		_ = a.st.Save(c)
+		logx.Check("插话落库", a.st.Save(c))
 	}
 }
 
@@ -231,7 +231,7 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 	// 只有真会摘要时才报 compacting。
 	if a.willSummarize(c) {
 		t.stage("compacting")
-		_ = a.maybeSummarize(ctx, c, keep)
+		logx.Check("摘要压缩", a.maybeSummarize(ctx, c, keep))
 	}
 	for round := 0; round < limit; round++ {
 		// 中途插话：把用户新消息插进本轮上下文（模型这一轮就能看到）
@@ -300,7 +300,7 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 			if pendingSeq == 0 || convID64 == 0 {
 				return
 			}
-			_ = a.st.UpdateMessage(convID64, pendingSeq, strings.TrimSpace(content.String()), reasoning.String(), reasonMs, status)
+			logx.Check("流式检查点落库", a.st.UpdateMessage(convID64, pendingSeq, strings.TrimSpace(content.String()), reasoning.String(), reasonMs, status))
 		}
 		t.stage("generating")
 		stats, err := a.llm.StreamWithTools(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, Tools: specs, MaxTokens: a.maxTokensOut(),
@@ -390,12 +390,12 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 			}
 			if sameCallStreak >= 3 {
 				if pendingSeq != 0 {
-					_ = a.st.DeleteMessage(convID64, pendingSeq)
+					logx.Check("删占位消息", a.st.DeleteMessage(convID64, pendingSeq))
 					pendingSeq = 0
 				}
 				note := "（检测到连续 3 轮调用同一个工具、同样参数，已中止以免空转。可以换个说法让我继续。）"
 				c.Messages = append(c.Messages, store.Message{Role: "assistant", Content: note, Origin: "system"})
-				_ = a.st.Save(c)
+				logx.Check("空转中止落库", a.st.Save(c))
 				if onDelta != nil {
 					onDelta(note, "")
 				}
@@ -406,7 +406,7 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 		// 记录带 tool_calls 的助手消息
 		// 工具轮放弃流式占位行（UpdateMessage 不写 tool_calls），改走下面的整体插入
 		if pendingSeq != 0 {
-			_ = a.st.DeleteMessage(convID64, pendingSeq)
+			logx.Check("删占位消息", a.st.DeleteMessage(convID64, pendingSeq))
 			pendingSeq = 0
 		}
 		c.Messages = append(c.Messages, store.Message{
@@ -475,7 +475,7 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 					Role: "user", Content: "（上一个工具的截图，请以图为准）", Images: imgs})
 			}
 		}
-		_ = a.st.Save(c) // 工具结果落库
+		logx.Check("工具结果落库", a.st.Save(c))
 	}
 	// 轮次用尽：不能静默返回空回复 ✗ —— 补一条说明并落库
 	note := fmt.Sprintf("（已达到工具轮次上限 %d 轮，本轮没有给出最终结论。可以追问一句\"继续\"让它接着做，或到设置里调高上限。）", limit)
@@ -1090,7 +1090,9 @@ func (a *Agent) clockText(c *store.Conversation) string {
 	now := time.Now()
 	var events []watch.Event
 	if watch.Default != nil {
-		events, _ = watch.Default.Recent(24 * time.Hour)
+		var err error
+		events, err = watch.Default.Recent(24 * time.Hour)
+		logx.Check("读观察事件", err)
 	}
 	return clock.Render(now, events, lastUserAt(c))
 }

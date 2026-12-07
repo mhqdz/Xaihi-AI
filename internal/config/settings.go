@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"xaihi/internal/logx"
 )
 
 // Settings 是全局常规配置（与 profile / 工具说明同级）。
@@ -26,7 +27,7 @@ func LoadSettings() Settings {
 	s := Settings{ToolRoundsEnabled: true, ToolRounds: 8, AutoArchiveEnabled: true, AutoArchiveDays: 7, ShotsAutoClean: true, ShotsKeepDays: 7}
 	b, err := os.ReadFile(settingsPath())
 	if err == nil {
-		_ = json.Unmarshal(b, &s)
+		logx.Check("解析 settings.json（已用默认值）", json.Unmarshal(b, &s))
 	}
 	if s.ToolRounds <= 0 {
 		s.ToolRounds = 8

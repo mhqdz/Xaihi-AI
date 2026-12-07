@@ -56,6 +56,9 @@ var reName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 func logWarn(format string, a ...any) { logx.Warn(format, a...) }
 
+// logCheck：记录被忽略的错误（见 logx.Check 的说明）
+func logCheck(what string, err error) { logx.Check(what, err) }
+
 func jsonUnmarshal(raw []byte, v any) error { return json.Unmarshal(raw, v) }
 
 func placeholders(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
