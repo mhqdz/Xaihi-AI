@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -70,6 +71,10 @@ func (s *Server) profileOf(c *store.Conversation) config.Profile {
 	return s.a.Profile()
 }
 
+// errConvBusy：目标会话正被另一个回合占着。此时还没有写任何消息，
+// 调用方可以重试（outbox）或改投收件箱（触发器）。
+var errConvBusy = errors.New("会话正在生成中")
+
 // runTurn：往会话投一条消息并跑一轮（outbox 投递也走这里）
 func (s *Server) runTurn(ctx context.Context, conv int64, text, origin string) error {
 	c, err := s.st.Get(fmt.Sprint(conv))
@@ -80,7 +85,7 @@ func (s *Server) runTurn(ctx context.Context, conv int64, text, origin string) e
 	// outbox 保持 pending，下一轮 ConsumeOutbox 会重试。
 	turnCtx, cancel, ok := s.beginTurn(ctx, c.ID)
 	if !ok {
-		return fmt.Errorf("会话 %s 正在生成中，稍后重试", c.ID)
+		return fmt.Errorf("%w：会话 %s，稍后重试", errConvBusy, c.ID)
 	}
 	defer s.endTurn(c.ID)
 	defer cancel()

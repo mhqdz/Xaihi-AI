@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -31,8 +32,19 @@ func (s *Server) NewHooks(dbPath, dir string) (*hook.Manager, error) {
 			}
 			conv = c
 		}
-		s.runTurn(ctx, conv, text, "trigger:"+d.Name)
-		return nil
+		err := s.runTurn(ctx, conv, text, "trigger:"+d.Name)
+		// 绑定的会话正在生成：退回收件箱再跑一次。
+		// 以前这里吞掉错误、恒返回 nil —— hook.Trigger 把"失败"当成功，
+		// once 钩子直接归档，这次唤醒在库里一个字都没留下（F-19）。
+		if errors.Is(err, errConvBusy) && conv == d.ConvID {
+			c, e := s.watchConv()
+			if e != nil {
+				return err
+			}
+			logx.Warn("触发器 %s：会话 %d 正忙，改投收件箱 %d", d.Name, conv, c)
+			return s.runTurn(ctx, c, text, "trigger:"+d.Name)
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -44,7 +56,9 @@ func (s *Server) NewHooks(dbPath, dir string) (*hook.Manager, error) {
 			logx.Warn("钩子到期提醒发不出去: %v", err)
 			return
 		}
-		s.runTurn(context.Background(), conv, text, "hook-expired")
+		if err := s.runTurn(context.Background(), conv, text, "hook-expired"); err != nil {
+			logx.Warn("钩子到期提醒投递失败: %v", err)
+		}
 	})
 	m.OnError(func(name string, err error) { logx.Warn("触发器 %s 执行失败: %v", name, err) })
 	logx.Info("触发器已装载 %d 个：%s", len(m.Names()), strings.Join(m.Names(), ", "))
