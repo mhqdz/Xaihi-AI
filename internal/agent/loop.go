@@ -303,7 +303,7 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 			_ = a.st.UpdateMessage(convID64, pendingSeq, strings.TrimSpace(content.String()), reasoning.String(), reasonMs, status)
 		}
 		t.stage("generating")
-		err := a.llm.StreamWithTools(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, Tools: specs, MaxTokens: a.maxTokensOut(),
+		stats, err := a.llm.StreamWithTools(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, Tools: specs, MaxTokens: a.maxTokensOut(),
 			ReasoningEffort: t.effort(a.reasoningEffort()), ReasoningBudget: a.reasoningBudgetParam(), SessionID: c.ID},
 			func(ch llm.Chunk) error {
 				if ch.Done {
@@ -336,7 +336,8 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 			}, &calls)
 		// 收尾计时：这一轮结束（正常结束、只有 tool_calls、或被中断）时停表，
 		// 否则工具轮（没有 content 增量）会永远是 0 ✓
-		t.stats(a.llm.Stats())
+		// 用量是本轮返回值，不再从共享 Client 读（并发会串台）。
+		t.stats(stats)
 		if reasonStart != 0 && reasonMs == 0 {
 			reasonMs = time.Now().UnixMilli() - reasonStart
 		}

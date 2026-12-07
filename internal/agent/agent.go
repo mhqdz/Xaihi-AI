@@ -149,7 +149,7 @@ func (a *Agent) Send(ctx context.Context, c *store.Conversation, text string,
 	}
 
 	var content, reasoning strings.Builder
-	err := a.llm.Stream(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, ReasoningEffort: a.profile.ReasoningEffort, SessionID: c.ID}, func(ch llm.Chunk) error {
+	_, err := a.llm.Stream(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, ReasoningEffort: a.profile.ReasoningEffort, SessionID: c.ID}, func(ch llm.Chunk) error {
 		if ch.Done {
 			return nil
 		}

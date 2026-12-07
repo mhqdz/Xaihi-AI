@@ -110,7 +110,7 @@ func TestSessionHeaderComesFromRequest(t *testing.T) {
 	// 同一个 Client 连发两个不同会话的请求
 	for _, id := range []string{"conv-1", "conv-2"} {
 		got = ""
-		_ = c.Stream(context.Background(), ChatRequest{Model: "m", SessionID: id}, func(Chunk) error { return nil })
+		_, _ = c.Stream(context.Background(), ChatRequest{Model: "m", SessionID: id}, func(Chunk) error { return nil })
 		if got != id {
 			t.Fatalf("会话 %s 的头应该是 %q，实际 %q", id, id, got)
 		}

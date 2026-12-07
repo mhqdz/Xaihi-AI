@@ -32,7 +32,7 @@ func TestStreamParsesDeltas(t *testing.T) {
 	defer srv.Close()
 	c := New(srv.URL, "")
 	var content, reasoning strings.Builder
-	err := c.Stream(context.Background(), ChatRequest{Model: "m"}, func(ch Chunk) error {
+	_, err := c.Stream(context.Background(), ChatRequest{Model: "m"}, func(ch Chunk) error {
 		if ch.Done {
 			return nil
 		}
@@ -58,7 +58,7 @@ func TestStreamToleratesGarbage(t *testing.T) {
 	defer srv.Close()
 	c := New(srv.URL, "")
 	var got strings.Builder
-	if err := c.Stream(context.Background(), ChatRequest{Model: "m"}, func(ch Chunk) error {
+	if _, err := c.Stream(context.Background(), ChatRequest{Model: "m"}, func(ch Chunk) error {
 		got.WriteString(ch.Delta)
 		return nil
 	}); err != nil {
@@ -76,7 +76,7 @@ func TestStreamUpstreamError(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "")
-	err := c.Stream(context.Background(), ChatRequest{Model: "m"}, func(Chunk) error { return nil })
+	_, err := c.Stream(context.Background(), ChatRequest{Model: "m"}, func(Chunk) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "400") {
 		t.Fatalf("应返回上游错误，得到 %v", err)
 	}
@@ -91,7 +91,7 @@ func TestToolCallAccumulation(t *testing.T) {
 	defer srv.Close()
 	c := New(srv.URL, "")
 	var calls []ToolCall
-	if err := c.StreamWithTools(context.Background(), ChatRequest{Model: "m"}, func(Chunk) error { return nil }, &calls); err != nil {
+	if _, err := c.StreamWithTools(context.Background(), ChatRequest{Model: "m"}, func(Chunk) error { return nil }, &calls); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 1 {

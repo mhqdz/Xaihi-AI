@@ -97,33 +97,7 @@ type Client struct {
 	// 严格的兼容实现遇到不认识的字段会 400，不能对没吐过思考的上游硬塞。
 	reasoningField string
 
-	mu    sync.Mutex
-	stats Stats
-}
-
-// Stats 返回最近一次流式请求的用量/速度
-func (c *Client) Stats() Stats {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stats
-}
-
-func (c *Client) setStats(st Stats) {
-	c.mu.Lock()
-	// 累加/覆盖：以最后一次上游上报为准
-	if st.PromptTokens > 0 {
-		c.stats.PromptTokens = st.PromptTokens
-	}
-	if st.CachedTokens > 0 {
-		c.stats.CachedTokens = st.CachedTokens
-	}
-	if st.CompletionTokens > 0 {
-		c.stats.CompletionTokens = st.CompletionTokens
-	}
-	if st.PredictedPerSec > 0 {
-		c.stats.PredictedPerSec = st.PredictedPerSec
-	}
-	c.mu.Unlock()
+	mu sync.Mutex
 }
 
 // learnFromDelta：从一次增量里学"上游用哪个思考字段"
@@ -282,37 +256,41 @@ type timingsLike struct {
 	PromptN         int     `json:"prompt_n"`
 }
 
-func (c *Client) captureStats(u *usageLike, t *timingsLike) {
-	st := Stats{}
+// applyStats：把一次上报合并进本次请求的 Stats。
+//
+// 用量统计属于**这一次请求**，不能存在共享 Client 上（同 profile 的两个会话
+// 并发时会互相覆盖）。同一个请求内以最后一次上报为准：上游给了 usage 就整体
+// 覆盖（包括把 cached 归零），不能"只覆盖非零"——那样 cached 从非零变零时会
+// 一直保留旧值。
+func applyStats(dst *Stats, u *usageLike, t *timingsLike) {
 	if u != nil {
-		st.PromptTokens = u.PromptTokens
-		st.CompletionTokens = u.CompletionTokens
+		dst.PromptTokens = u.PromptTokens
+		dst.CompletionTokens = u.CompletionTokens
+		dst.CachedTokens = 0
 		if u.PromptTokensDetails != nil {
-			st.CachedTokens = u.PromptTokensDetails.CachedTokens
+			dst.CachedTokens = u.PromptTokensDetails.CachedTokens
 		}
 	}
-	if t != nil && t.PredictedPerSec > 0 {
-		st.PredictedPerSec = t.PredictedPerSec
-		if st.CompletionTokens == 0 {
-			st.CompletionTokens = t.PredictedN
+	if t != nil {
+		dst.PredictedPerSec = t.PredictedPerSec
+		if dst.CompletionTokens == 0 && t.PredictedN > 0 {
+			dst.CompletionTokens = t.PredictedN
 		}
-	}
-	if st.PromptTokens > 0 || st.CompletionTokens > 0 || st.PredictedPerSec > 0 {
-		c.setStats(st)
 	}
 }
 
-// Stream 逐块返回增量；onChunk 返回错误即中止。
-func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk) error) error {
+// Stream 逐块返回增量；onChunk 返回错误即中止。返回本次请求的用量/速度。
+func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk) error) (Stats, error) {
+	var stats Stats
 	req.Stream = true
 	resp, err := c.post(ctx, req, req.SessionID)
 	if err != nil {
-		return err
+		return stats, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
-		return fmt.Errorf("upstream %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return stats, fmt.Errorf("upstream %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
@@ -326,7 +304,7 @@ func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
-			return onChunk(Chunk{Done: true})
+			return stats, onChunk(Chunk{Done: true})
 		}
 		var ev struct {
 			Choices []struct {
@@ -343,7 +321,7 @@ func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			continue // 容忍非标准块
 		}
-		c.captureStats(ev.Usage, ev.Timings)
+		applyStats(&stats, ev.Usage, ev.Timings)
 		for _, ch := range ev.Choices {
 			d := ch.Delta
 			reasoning := d.ReasoningContent
@@ -353,12 +331,12 @@ func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk
 			c.learnFromDelta(d.ReasoningContent, d.Reasoning)
 			if d.Content != "" || reasoning != "" {
 				if err := onChunk(Chunk{Delta: d.Content, Reasoning: reasoning}); err != nil {
-					return err
+					return stats, err
 				}
 			}
 		}
 	}
-	return sc.Err()
+	return stats, sc.Err()
 }
 
 // Chat 非流式（P0 的 REPL 也用流式，这个留给测试和工具阶段）。
@@ -392,16 +370,18 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (string, error) {
 var _ = time.Second
 
 // StreamWithTools：带工具的流式请求；tool_calls 按 index 累积分片后返回。
-func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk func(Chunk) error, calls *[]ToolCall) error {
+// 同时返回本次请求的用量/速度（不放在共享 Client 上，避免并发串台）。
+func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk func(Chunk) error, calls *[]ToolCall) (Stats, error) {
+	var stats Stats
 	req.Stream = true
 	resp, err := c.post(ctx, req, req.SessionID)
 	if err != nil {
-		return err
+		return stats, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
-		return fmt.Errorf("upstream %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return stats, fmt.Errorf("upstream %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
@@ -437,7 +417,7 @@ func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk f
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			continue
 		}
-		c.captureStats(ev.Usage, ev.Timings)
+		applyStats(&stats, ev.Usage, ev.Timings)
 		for _, ch := range ev.Choices {
 			d := ch.Delta
 			r := d.ReasoningContent
@@ -448,7 +428,7 @@ func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk f
 			if d.Content != "" || r != "" {
 				if onChunk != nil {
 					if err := onChunk(Chunk{Delta: d.Content, Reasoning: r}); err != nil {
-						return err
+						return stats, err
 					}
 				}
 			}
@@ -475,5 +455,5 @@ func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk f
 			*calls = append(*calls, *c)
 		}
 	}
-	return sc.Err()
+	return stats, sc.Err()
 }
