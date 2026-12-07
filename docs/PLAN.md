@@ -136,7 +136,8 @@ type Hooks struct {
 
 现在的行为（改脚本时保持）：
 
-1. `go build -o /tmp/xaihi.new.$$ ./cmd/xaihi`：先构建到临时文件，失败不影响线上。
+1. `go build -o /tmp/xaihi.new.$$ -ldflags "-X main.version=<commit>" ./cmd/xaihi`：
+   先构建到临时文件，失败不影响线上；commit 短 id 嵌进二进制，部署后 `xaihi version` 可查。
 2. 前端**原子构建**：`npm run build -- --outDir dist.new --emptyOutDir`，成功后才
    `mv dist.new dist`；构建失败时线上 `web/dist` 原样不动（不会白屏）。
 3. 覆盖二进制前备份 `~/.local/bin/xaihi.prev`；健康检查失败或启动失败时自动回滚并 `exit 1`。

@@ -47,8 +47,14 @@ build_go() {
   say "构建后端…"
   cd "$ROOT"
   export PATH="$PATH:/usr/local/go/bin"
-  go build -o "$TMP" ./cmd/xaihi
-  say "  ok: $(du -h "$TMP" | cut -f1)"
+  # 把 commit 短 id 嵌进二进制：部署后 `xaihi version` 能确认跑的是哪个提交
+  VER="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)"
+  [ -n "$VER" ] || VER="unknown"
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    VER="$VER-dirty"
+  fi
+  go build -o "$TMP" -ldflags "-X main.version=$VER" ./cmd/xaihi
+  say "  ok: $(du -h "$TMP" | cut -f1) · version=$VER"
 }
 
 # 2) 前端（原子构建：先写 dist.new，成功后才替换 dist；
