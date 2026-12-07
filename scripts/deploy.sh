@@ -50,7 +50,8 @@ build_go() {
   # 把 commit 短 id 嵌进二进制：部署后 `xaihi version` 能确认跑的是哪个提交
   VER="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)"
   [ -n "$VER" ] || VER="unknown"
-  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+  # 只认已跟踪文件的改动：未跟踪的临时目录（.tmp-*）不该把版本标成 dirty
+  if ! git -C "$ROOT" diff-index --quiet HEAD -- 2>/dev/null; then
     VER="$VER-dirty"
   fi
   go build -o "$TMP" -ldflags "-X main.version=$VER" ./cmd/xaihi
