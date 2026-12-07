@@ -221,6 +221,18 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 
 	limit := t.maxRounds()
 	lastSig, sameCallStreak := "", 0
+	keep := a.profile.KeepMessages
+	if keep <= 0 {
+		keep = a.cfg.KeepMessages
+	}
+	// 摘要压缩每个回合**最多做一次**（原来在工具轮循环里，超阈值会话的每个
+	// 工具轮都会额外调一次摘要模型；而且每次重算 Summary → 系统提示前缀每轮
+	// 都变，KV 缓存全废）。下面 maybeSummarize 自己会判断阈值与新增量。
+	// 只有真会摘要时才报 compacting。
+	if a.willSummarize(c) {
+		t.stage("compacting")
+		_ = a.maybeSummarize(ctx, c, keep)
+	}
 	for round := 0; round < limit; round++ {
 		// 中途插话：把用户新消息插进本轮上下文（模型这一轮就能看到）
 		for _, text := range t.drainInterjects() {
@@ -230,18 +242,6 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 			c.Messages = append(c.Messages, store.Message{Role: "user", Content: text})
 			t.interject(text)
 		}
-		// 超阈值就先做一次摘要压缩（带检查点），再走轻量裁剪兜底
-		keep := a.profile.KeepMessages
-		if keep <= 0 {
-			keep = a.cfg.KeepMessages
-		}
-		// 只有真会压缩时才报 compacting。原来是无条件发，于是每轮都闪一下
-		// 「压缩中…（上下文超阈值，正在写摘要）」—— 新会话离阈值还差得远，
-		// 这句话是假的（maybeSummarize 内部自己会判断阈值，直接返回）。
-		if a.willSummarize(c) {
-			t.stage("compacting")
-		}
-		_ = a.maybeSummarize(ctx, c, keep)
 		t.stage("generating")
 		beforeChars := 0
 		for _, m := range c.Messages {
@@ -713,17 +713,60 @@ func compact(msgs []llm.Message, keep int, budget int) []llm.Message {
 	return out
 }
 
-// willSummarize：本轮是否真的会触发摘要压缩。和 maybeSummarize 的入口条件保持一致
-// （超过 compactAt），用来决定要不要给前端发 compacting 阶段。
+// summarizePlan：本轮摘要要覆盖的范围 [start, cut)，以及其中"上次摘要之后
+// 新增"的字符数。ok=false 表示没有值得摘要的新内容（没到切点 / 已经摘过这一段 /
+// 新增太少）。willSummarize 与 maybeSummarize 共用同一份判断，避免"报压缩中
+// 但什么都没做"。
+func (a *Agent) summarizePlan(c *store.Conversation, keep int) (start, cut, newChars int, ok bool) {
+	cut = len(c.Messages) - keep
+	if cut <= 0 {
+		return 0, 0, 0, false
+	}
+	// 切点落在 user 上：否则会把 tool_call 与它的结果拆开
+	for cut < len(c.Messages) && c.Messages[cut].Role != "user" {
+		cut++
+	}
+	if cut <= 0 {
+		return 0, 0, 0, false
+	}
+	// SummaryUpto 之前的内容已经进过摘要，不再重复送一遍
+	for start < cut && c.Messages[start].Seq <= c.SummaryUpto {
+		start++
+	}
+	if start >= cut {
+		return 0, 0, 0, false
+	}
+	for _, m := range c.Messages[start:cut] {
+		newChars += wireLen(m.Content)
+	}
+	// 新增太少就先不摘：摘要模型也是一次真金白银的调用，
+	// 每个回合/每个工具轮都拿一点点新内容去重算一次不值得。
+	// （SummaryUpto==0 是第一次摘要，不设这个门槛。）
+	if c.SummaryUpto > 0 && newChars < a.compactAt()/8 {
+		return 0, 0, 0, false
+	}
+	return start, cut, newChars, true
+}
+
+// willSummarize：本轮是否真的会触发摘要压缩（与 maybeSummarize 同一份判断），
+// 用来决定要不要给前端发 compacting 阶段。
 func (a *Agent) willSummarize(c *store.Conversation) bool {
 	total := 0
 	for _, m := range c.Messages {
 		total += wireLen(m.Content)
 	}
-	return total >= a.compactAt()
+	if total < a.compactAt() {
+		return false
+	}
+	keep := a.profile.KeepMessages
+	if keep <= 0 {
+		keep = a.cfg.KeepMessages
+	}
+	_, _, _, ok := a.summarizePlan(c, keep)
+	return ok
 }
 
-// maybeSummarize：超过预算的一半时，把"最近 keep 条之前"的消息交给摘要模型，
+// maybeSummarize：超过预算时，把"最近 keep 条之前"的消息交给摘要模型，
 // 生成检查点（summary + upto + model + ts）。失败不阻断本轮（降级为轻量裁剪）。
 func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep int) error {
 	total := 0
@@ -733,24 +776,27 @@ func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep 
 	if total < a.compactAt() {
 		return nil
 	}
-	cut := len(c.Messages) - keep
-	if cut <= 0 {
-		return nil
-	}
-	for cut < len(c.Messages) && c.Messages[cut].Role != "user" {
-		cut++
-	}
-	if cut <= 0 {
+	start, cut, _, ok := a.summarizePlan(c, keep)
+	if !ok {
 		return nil
 	}
 	var b strings.Builder
-	for _, m := range c.Messages[:cut] {
+	head := "把下面的对话压缩成不超过 400 字的摘要，供后续继续工作使用。"
+	if c.Summary != "" {
+		// 只把上次摘要之后的新增部分交给模型，旧的摘要作为起点带上，
+		// 免得每次都把整段历史重发一遍。
+		head = "下面是已有摘要和新增对话。把它们合并成不超过 400 字的摘要，供后续继续工作使用。"
+		b.WriteString("[已有摘要]\n")
+		b.WriteString(c.Summary)
+		b.WriteString("\n\n[新增对话]\n")
+	}
+	for _, m := range c.Messages[start:cut] {
 		b.WriteString(m.Role)
 		b.WriteString(": ")
 		b.WriteString(tailRunes(m.Content, 400))
 		b.WriteString("\n")
 	}
-	prompt := "把下面的对话压缩成不超过 400 字的摘要，供后续继续工作使用。务必保留：" +
+	prompt := head + "务必保留：" +
 		"任务目标、已确认的决策、涉及的文件路径与服务端口、遇到的问题与结论、下一步。" +
 		"不要编造；不确定就写\"不确定\"。\n\n" + b.String()
 
