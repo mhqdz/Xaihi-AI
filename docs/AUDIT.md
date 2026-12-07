@@ -1191,6 +1191,10 @@ fmt.Fprintf(os.Stderr, "会话已保存: %s（xaihi show %s）\n", c.ID, c.ID)
 
 ### U-1 同一条流式输出被渲染成 3 份（刷新后恢复）
 
+**状态（2026-12-08）**：⚠️ 部分缓解，未复现验证。F-12 给断线重放加了「按出现次数去重」
+（`attachStream` 的 `baseline` / `toolSeen`），但"多条 SSE 连接同时渲染"这条根因
+没有专门处理 —— 需要按本节末尾的三条验证方法实测一次才能确认。
+
 **现象**（2026-12-01 21:56，conv 1471，profile llm-local，glm-5.3-flash）：
 
 同一轮的 Tool 组里出现 **3 张完全相同的 bash 卡片**（命令一样、都是「执行中 58.5s」），
@@ -1229,6 +1233,9 @@ select count(*) from messages where conv_id=1471 and tool_calls like '%journalct
 
 ### U-2 生成过程中看不到「中止」按钮
 
+**状态（2026-12-08）**：❌ 仍未修。按钮逻辑没动过（`web/src/App.jsx` 里仍是
+"输入框有文字就换成插话按钮"，此时点不到中止）。修法见本节末尾。
+
 **现象**（2026-12-01，conv 1471）：模型正在生成、工具在跑，但输入框右侧没有「中止」按钮，
 点不到停止入口，只能等它跑完。
 
@@ -1262,7 +1269,12 @@ select count(*) from messages where conv_id=1471 and tool_calls like '%journalct
 那是个界面决策，不是纯 bug 修复，等前端这一批一起做。
 
 
+## 已修（保留记录）
+
 ### U-3 后台会话在跑时，新建会话发不出去（busy 是全局状态 + openConv 提前 return）
+
+**状态**：✅ 已修（F-12，提交 `64ffbe4`）—— `busy` 换成按会话的 `runningConvs`，
+新建会话不再提前 return 丢掉运行态。
 
 **现象**（2026-12-04 实录）：会话 A 正在生成，点「新建会话」后输入并回车——
 **没有任何反应**，输入框被清空、消息不出现、也不报错。
@@ -1293,6 +1305,9 @@ select count(*) from messages where conv_id=1471 and tool_calls like '%journalct
 且两个会话各自独立收流。
 
 ### U-4 不同会话的工具调用显示错位（流式缓冲与 tool 事件都没有会话绑定）
+
+**状态**：✅ 已修（F-12，提交 `64ffbe4`）—— `stream` 改成按会话索引、
+所有 SSE 回调以"这条流的 conv"为 key、写 `msgs` 前过 `viewing()` 门禁。
 
 **现象**：A 在后台跑工具，切到 B（或新建会话）时，**B 的正文区冒出 A 的工具卡**、
 A 的"生成中…"气泡；有时 A 跑完还会把视野强行切回 A。

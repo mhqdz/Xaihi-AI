@@ -1,16 +1,43 @@
 # xaihi 文档索引
 
+分三类看：**当前有效**（跟着代码走，改代码要同步改）、**记录**（历史，不再更新）、**专题**。
+
+## 当前有效
+
 | 内容 | 位置 |
 |---|---|
-| 接口（路由 / SSE 事件 / 上下文统计 / 插件增删 / 示例） | `docs/API.md` |
-| 设计理念（为什么这样做：插件两层、上下文口径、生成保险、设置分层） | `docs/DESIGN.md` |
-| 前端视觉约定（色阶/字体/卡片/消息三态/右栏/按钮/坑） | `docs/UI.md` |
-| 修复记录（踩过的坑：现象→原因→修法） | `docs/REPAIR.md` |
-| 计划与待办（插件进度、部署脚本、下一步） | `docs/PLAN.md` |
-| 前端重构计划（架构 A、Step 2/3、坑与验收） | `docs/REFACTOR-UI.md` |
-| 交接与唤醒（配方/子会话/outbox/失败矩阵） | `docs/HANDOFF.md` |
-| **前端全面优化 · 交接包**（备份/现状/功能与接口清单/人物卡/优化候选/验证/开工清单） | `docs/UI-OPTIMIZATION.md` |
-| **审计报告**（分级问题清单：现象/根因/修复/验证 + 测试脚本 + 截图） | `docs/AUDIT.md` |
+| 接口：路由 / SSE 事件 / 工具与插件 / 钩子 / 上下文统计 | [API.md](API.md) |
+| 设计理念：为什么这样做（插件两层、上下文口径、生成保险、设置分层） | [DESIGN.md](DESIGN.md) |
+| 前端视觉约定：色阶 / 字体 / 卡片 / 消息三态 / 右栏 / 按钮 / 坑 | [UI.md](UI.md) |
+| **计划与待办**：当前待办（带验收与依赖）+ 历史决策记录 | [PLAN.md](PLAN.md) |
+| **缺陷登记**：P0/P1/P2 历史审计 + 待修（U-1/U-2）+ 已修（U-3/U-4） | [AUDIT.md](AUDIT.md) |
+| 交接与唤醒功能：配方 / 子会话 / outbox / 失败矩阵 | [HANDOFF.md](HANDOFF.md) |
+| 踩坑记录：现象 → 原因 → 修法 | [REPAIR.md](REPAIR.md) |
 
-知识库里只保留一条运行事实：`kb get 010600`（xaihi 使用方法：端口/目录/配置/常用命令）。
-改文档直接改本目录的 markdown；改运行事实走 `kb update 010600 <草稿.md>`。
+**开工顺序**：先读 [PLAN.md](PLAN.md) 的「当前待办」，再按需查 API/DESIGN。
+
+## 记录（历史，不再更新）
+
+| 内容 | 位置 | 说明 |
+|---|---|---|
+| 2026-12-07 那轮修复清单（F-1～F-22） | [FIXLIST-2026-12-07.md](FIXLIST-2026-12-07.md) | ✅ 全部完成，含验收记录 |
+| 2026-11-10 会话交接快照 | [SESSION-HANDOFF.md](SESSION-HANDOFF.md) | ⚠️ 已过时（改名/钩子入库/重构都发生在其后） |
+| 2026-11-03 交接功能自主审计 | [HANDOFF-AUDIT.md](HANDOFF-AUDIT.md) | 历史审计 |
+| 前端重构计划（架构 A） | [REFACTOR-UI.md](REFACTOR-UI.md) | 当时的设计，已落地 |
+| 前端全面优化交接包 | [UI-OPTIMIZATION.md](UI-OPTIMIZATION.md) | 当时的现状快照 |
+
+## 专题
+
+| 内容 | 位置 |
+|---|---|
+| 记忆系统：现状、边界与缺口 | [MEMORY-STATUS.md](MEMORY-STATUS.md) |
+| 记忆/wiki/人格：开发路线图 | [MEMORY-ROADMAP.md](MEMORY-ROADMAP.md) |
+| Dreaming：手动、单人格、wiki-only 的闭环 | [DREAMING.md](DREAMING.md) |
+| StS2 文本桥（给 agent 的施工说明，另一个项目） | [STS2-BRIDGE.md](STS2-BRIDGE.md) |
+
+## 约定
+
+- 改代码时同步改对应文档；**状态类信息**（做完没做完）只写在 PLAN / AUDIT 里，其他文档不要重复。
+- 新缺陷记到 [AUDIT.md](AUDIT.md)，带编号（U-n）与状态（待修 / 已修 + 提交号）。
+- 知识库里只保留一条运行事实：`kb get 010600`（端口 / 目录 / 配置 / 常用命令）。
+  改运行事实走 `kb update 010600 <草稿.md>`，不要写进本目录。

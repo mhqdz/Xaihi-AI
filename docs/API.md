@@ -364,9 +364,8 @@ fired_at=2026-12-04T22:37:38  status=active
 # 同一张表里由 JSON 导入的 h3-w4a8-watch：conv_id=1445，能唤醒
 ```
 
-顺带发现第二个疑点（未验证）：`xaihi hook add …` 不传 `--quota` 时表里存的是
-`quota=0`，而上文写"默认每钩子 10 次"、校验范围是 1..200。0 到底是"不限"还是
-"零配额"没有确认，二次触发时可能直接被挡。
+（已澄清）`--quota` 不传时表里存 0，但 0 表示"用默认值 10"，不是"零配额"：
+运行时走 `Def.quota()`，`QuotaPerDay > 0` 才用显式值。
 
 绕法（在修好之前）：
 - 任务在对话里发起时，用 `hook_add` 工具注册，不要用 CLI；
@@ -411,7 +410,8 @@ curl -s --unix-socket ~/.data/xaihi/xaihi.sock \
 `/api/trigger`，如果注册也走 HTTP，那就等于它们能给 agent 装一个永久钩子 —— 一条提权路径。
 CLI 需要的是本地 shell 权限，边界清楚得多。
 
-**文件归 xaihi 维护**（和 `kb` 的 `.kbx` 一个规矩：工具写的，人不手改）：
+**定义落在 `xaihi.db` 的 `hooks` 表，不是文件**（文件通道已废弃：曾经被
+`bash cat > hooks/x.json` 绕过，抄旧模板把已删除的会话 id 带了进去）。
 
 ```bash
 xaihi hook add game-exit --prompt "我从游戏退出来了。看看有没有该提醒我的。" \
@@ -420,40 +420,22 @@ xaihi hook list
 xaihi hook rm game-exit
 ```
 
-它负责校验（名字只能是 `a-z0-9_-`，因为名字就是文件名；配额 1..200；冷却 0..3600）、
-按固定字段顺序写 JSON（diff 干净）、5 秒内热重载。
+校验：名字 `a-z0-9_-`、配额 1..200、冷却 0..3600。`--quota` 不传时表里存 0，
+**0 表示"用默认 10"**（`Def.quota()`），不是"零配额"。
 
-落盘后长这样（`~/.data/xaihi/hooks/<名字>.json`），**没有"什么时候"这个字段**：
-
-```json
-{"name":"game-exit","mode":"speak","prompt":"我从游戏退出来了。",
- "quota_per_day":10,"cooldown_s":3}
-```
-
-- `mode: speak` 说话；`silent` 只做事不主动开口（提示会写在上下文里）。
-- 触发后写进一个固定的「观察」会话（`kind=watch`），不碰正在聊的会话。
+- `mode: speak` 说话；`silent` 只做事不主动开口（提示里会加一句"这是静默触发"）。
+- 触发时写回 `conv_id` 绑定的会话；没绑定、或那个会话已被删 → 收件箱（观察会话）。
 - 上下文里一定带 `[触发器 <名字>] 数据：{…}`，否则模型不知道为什么被叫醒。
 
-**防失控只靠配额**（不做深度限制）：每天每钩子 10 次，用完当天不再响应。
+**防失控只靠配额**（不做深度限制）：每个钩子每天默认 10 次，用完当天不再响应；
+计数在库里（`fired_day` / `fired_day_count`），重启不清零。
 
 **内置事件源**：观察器（`internal/watch`）检测到窗口消失时，会调**同一个**触发入口
-（钩子名 `app-close`，数据是 `{app,title,pid}`）。所以内置事件和你自己的脚本完全同权：
-没定义 `app-close` 就安静跳过，定义了才走配额与冷却。
+（钩子名 `app-close`，数据是 `{app,title,pid}`）。没定义 `app-close` 就安静跳过，
+定义了才走配额与冷却。
 
-```json
-// ~/.data/xaihi/hooks/app-close.json
-{"name":"app-close","mode":"speak",
- "prompt":"我关掉了一个窗口（见数据）。异常退出就提一句，正常关窗别打扰我。"}
-```
-
-**silent 模式**：只做事、不主动开口（提示里会加一句"这是静默触发"）。
-实测例子：触发后模型真的执行了 `cp`（工具返回 exit 0、文件生成），回复只有一个「好」。
-
-```json
-{"name":"backup-demo","mode":"silent","quota_per_day":3,
- "prompt":"用 bash 把 ~/.data/xaihi/profiles.json 复制到 /tmp/xaihi-backup.json，做完只回一个词：好。"}
-```
-链条再长也会自己停。
+**silent 模式实测**：触发后模型真的执行了 `cp`（工具返回 exit 0、文件生成），
+回复只有一个「好」。链条再长也会自己停。
 
 **长期记忆**（`internal/memory`）：一条记忆 =
 `~/.data/xaihi/memory/personas/<人格>/<scope>/<id>.md`，
