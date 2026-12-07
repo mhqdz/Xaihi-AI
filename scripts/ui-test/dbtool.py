@@ -11,7 +11,7 @@ import os
 import sqlite3
 from datetime import datetime
 
-DB = os.path.expanduser("~/.data/agentd/agentd.db")
+DB = os.path.expanduser("~/.data/xaihi/xaihi.db")
 
 
 def new_conv(title="ui-test"):

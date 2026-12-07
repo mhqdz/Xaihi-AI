@@ -450,7 +450,7 @@ def plugin_flow(s):
     # 文件名必须跟着改：只改内容、文件名不动的话，新建一个与旧文件名同名的
     # 插件会把它覆盖掉（工具凭空消失）
     files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(
-        os.path.expanduser("~/.data/agentd/tools.d"), "cfg_plugin*.json")))
+        os.path.expanduser("~/.data/xaihi/tools.d"), "cfg_plugin*.json")))
     check("文件名跟着改成新名字", files == ["cfg_plugin2.json"], files)
     # 撞名要拒绝，而不是覆盖。必须撞一个**确实存在**的插件：
     # 改成空闲名字是合法操作（那是普通改名），不是撞名。
@@ -475,7 +475,7 @@ def tool_issue_notice(s):
     print("第五部分：插件加载失败的提示")
     print("=" * 62)
     import os
-    path = os.path.expanduser("~/.data/agentd/tools.d/zz_probe_bad.json")
+    path = os.path.expanduser("~/.data/xaihi/tools.d/zz_probe_bad.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"name": "zz_probe_bad", "description": "故意坏的常驻插件",
                    "command": ["/bin/echo", "x"], "persistent": True, "timeoutMs": 3000}, f)
@@ -510,7 +510,7 @@ def tasks_section(s):
     import sqlite3
     import dbtool
 
-    db = os.path.expanduser("~/.data/agentd/agentd.db")
+    db = os.path.expanduser("~/.data/xaihi/xaihi.db")
     s.get(B + "/?settings=1&conv=51")
     time.sleep(2.5)
     empty = s.js("""const el=[...document.querySelectorAll('.col-list .set-meta')]
@@ -745,7 +745,7 @@ def task_deeplink():
     import sqlite3
     import dbtool
 
-    db = os.path.expanduser("~/.data/agentd/agentd.db")
+    db = os.path.expanduser("~/.data/xaihi/xaihi.db")
     cid = dbtool.new_conv("cfg-task-dl")
     tid = None
     s = Session(1600, 1000)
@@ -1034,7 +1034,7 @@ def two_layers():
         hint = s.js("""return [...document.querySelectorAll('.col-detail .field-hint')]
             .map(e=>e.textContent).find(t=>/个模型|拉不到/.test(t))""")
         check("聚焦后懒加载上游列表", isinstance(hint, str) and "个模型" in hint, hint)
-        opts = s.js("return [...document.querySelectorAll('#agentd-model-ids option')].map(o=>o.value)")
+        opts = s.js("return [...document.querySelectorAll('#xaihi-model-ids option')].map(o=>o.value)")
         check("下拉里有上游报的模型", isinstance(opts, list) and len(opts) > 0, opts[:3])
 
         # —— 选模型会自动填能力 ——
@@ -1046,7 +1046,7 @@ def two_layers():
           const set=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set;
           set.call(sel, %s); sel.dispatchEvent(new Event('change',{bubbles:true})); return 1""" % json.dumps(ep["name"]))
         time.sleep(3.0)
-        mname = s.js("""return [...document.querySelectorAll('#agentd-model-ids option')].map(o=>o.value)[0]""")
+        mname = s.js("""return [...document.querySelectorAll('#xaihi-model-ids option')].map(o=>o.value)[0]""")
         if mname:
             s.js("""const el=document.querySelector('.col-detail input[list]');
               const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;

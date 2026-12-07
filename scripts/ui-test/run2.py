@@ -86,7 +86,7 @@ s2.close()
 # 清理：测试任务 + 它所在的会话，别在库里留 running/done 的孤儿
 if task_conv:
     try:
-        c = sqlite3.connect(os.path.expanduser("~/.data/agentd/agentd.db"))
+        c = sqlite3.connect(os.path.expanduser("~/.data/xaihi/xaihi.db"))
         c.execute("delete from task_steps where task_id=?", (task_id,))
         c.execute("delete from tasks where parent_conv=?", (int(task_conv),))
         # smoke 任务跑完会往 outbox 写一条「任务回报」，父会话被删后它就是孤儿

@@ -10,7 +10,7 @@ from wd import Session, req
 from dbtool import new_conv, drop_conv
 
 BASE = "http://127.0.0.1:18400"
-DB = os.path.expanduser("~/.data/agentd/agentd.db")
+DB = os.path.expanduser("~/.data/xaihi/xaihi.db")
 
 CASES = [
     ("emoji", "🎉🎊✨🚀🦊 全部渲染 🌈"),

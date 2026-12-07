@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dbtool import new_conv, drop_conv
 
 B = "http://127.0.0.1:18400"
-DB = os.path.expanduser("~/.data/agentd/agentd.db")
+DB = os.path.expanduser("~/.data/xaihi/xaihi.db")
 FAIL = []
 
 

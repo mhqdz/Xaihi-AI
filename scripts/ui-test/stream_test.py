@@ -3,7 +3,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dbtool import new_conv as _mkconv, drop_conv
 
 BASE = "http://127.0.0.1:18400"
-DB = "/home/mhqdz/.data/agentd/agentd.db"
+DB = "/home/mhqdz/.data/xaihi/xaihi.db"
 
 def post(path, body, timeout=120):
     req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(),

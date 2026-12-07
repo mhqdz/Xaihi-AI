@@ -63,7 +63,7 @@ CASES = [
     ("/api/shots/cleanup", "POST", 415, "text/plain"),
     ("/api/endpoints/probe", "POST", 415, "text/plain"),
     # 目录遍历：%2F 在 path.Clean 之后才解码，曾是整个数据库可下载（P0-3）
-    ("/shots/..%2Fagentd.db", "GET", 404),
+    ("/shots/..%2Fxaihi.db", "GET", 404),
     ("/shots/..%2Fui.json", "GET", 404),
     ("/shots/..%2F..%2F.ssh%2Fid_rsa", "GET", 404),
 ]

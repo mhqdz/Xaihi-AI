@@ -5,8 +5,8 @@
   "steps": [
     { "run": "echo step-one" },
     { "run": "sleep 1" },
-    { "run": "date +%s > /tmp/agentd-smoke.txt" }
+    { "run": "date +%s > /tmp/xaihi-smoke.txt" }
   ],
   "restore": [ { "run": "echo restore-done" } ],
-  "artifacts": ["/tmp/agentd-smoke.txt"]
+  "artifacts": ["/tmp/xaihi-smoke.txt"]
 }

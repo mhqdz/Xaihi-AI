@@ -19,9 +19,9 @@ sys.path.insert(0, "scripts/ui-test")
 from wd import Session, req
 
 PORT = 18514
-DIR = "/tmp/agentd-shotstest"
-BIN = os.path.expanduser("~/.local/bin/agentd")
-WEB = os.path.expanduser("~/Workspace/agentd/web/dist")
+DIR = "/tmp/xaihi-shotstest"
+BIN = os.path.expanduser("~/.local/bin/xaihi")
+WEB = os.path.expanduser("~/Workspace/Xaihi-AI/web/dist")
 B = f"http://127.0.0.1:{PORT}"
 fails = []
 
@@ -67,11 +67,11 @@ def main():
     env = dict(os.environ, AGENTD_ADDR=f"127.0.0.1:{PORT}", AGENTD_DATA_DIR=DIR,
                AGENTD_PROFILES=os.path.join(DIR, "profiles.json"), AGENTD_WEB_DIR=WEB)
     proc = subprocess.Popen([BIN, "serve"], env=env,
-                            stdout=open("/tmp/agentd-shotstest.log", "wb"), stderr=subprocess.STDOUT)
+                            stdout=open("/tmp/xaihi-shotstest.log", "wb"), stderr=subprocess.STDOUT)
     s = None
     try:
         if not wait_up():
-            print("  ✗ 隔离实例没起来，见 /tmp/agentd-shotstest.log")
+            print("  ✗ 隔离实例没起来，见 /tmp/xaihi-shotstest.log")
             return 1
         check("隔离实例起来", True)
         check("初始有 3 张", len(os.listdir(shots)) == 3, os.listdir(shots))

@@ -3,7 +3,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wd import Session, req
 from dbtool import new_conv, drop_conv
 
-DB = os.path.expanduser("~/.data/agentd/agentd.db")
+DB = os.path.expanduser("~/.data/xaihi/xaihi.db")
 
 FAIL = []
 def check(name, cond, extra=""):
