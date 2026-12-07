@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -350,5 +352,26 @@ func TestAgentForCachesByProfile(t *testing.T) {
 	other := config.Profile{Name: "cachetest2", Model: "m1", Tools: []string{"bash"}}
 	if s.agentFor(other) == a1 {
 		t.Fatal("不同 profile 不该共用同一个 Agent")
+	}
+}
+
+// F-2：插件改名的 original_name 是路径拼接 + os.Remove 的输入，
+// 越界值必须在 HTTP 层就 400，且不能动 tools.d 外面的文件。
+func TestPluginSaveRejectsTraversal(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	dir := t.TempDir()
+	t.Setenv("XAIHI_DATA_DIR", dir)
+	outside := filepath.Join(dir, "profiles.json")
+	if err := os.WriteFile(outside, []byte(`{"keep":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"name":"safe","originalName":"../profiles","command":["bash","-c","echo 1"]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, jsonReq("PUT", "/api/plugins", body))
+	if rec.Code != 400 {
+		t.Fatalf("越界 originalName 应 400，得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("tools.d 外的文件被删了: %v", err)
 	}
 }

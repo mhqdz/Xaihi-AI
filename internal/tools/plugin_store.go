@@ -46,6 +46,12 @@ func SavePlugin(d PluginDraft) error {
 	if !pluginNameRe.MatchString(name) {
 		return fmt.Errorf("名字要小写字母开头，只用 a-z 0-9 _（2~41 位）")
 	}
+	// OriginalName 是旧文件名（不含 .json），会被拼成路径并 os.Remove。
+	// 不校验的话 "../profiles" 能删掉 tools.d 外面的文件 —— 改名走的是同一个入口。
+	orig := strings.TrimSpace(d.OriginalName)
+	if orig != "" && !pluginNameRe.MatchString(orig) {
+		return fmt.Errorf("旧名字 %q 不合法：要小写字母开头，只用 a-z 0-9 _（2~41 位）", orig)
+	}
 	if len(d.Command) == 0 {
 		return fmt.Errorf("command 不能为空")
 	}
@@ -76,10 +82,13 @@ func SavePlugin(d PluginDraft) error {
 		return err
 	}
 	target := filepath.Join(dir, name+".json")
-	orig := strings.TrimSpace(d.OriginalName)
 	oldPath := ""
 	if orig != "" && orig != name {
 		oldPath = filepath.Join(dir, orig+".json")
+		// 兜底：即使上面的正则将来被放宽，也不允许拼出插件目录之外的路径
+		if filepath.Dir(oldPath) != filepath.Clean(dir) {
+			return fmt.Errorf("旧名字 %q 不合法：不在插件目录内", orig)
+		}
 		// 新名字的文件已经存在、又不是自己 → 那个名字被别的插件占着
 		if oldPath != target {
 			if _, err := os.Stat(target); err == nil {
