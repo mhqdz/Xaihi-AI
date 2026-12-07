@@ -23,6 +23,25 @@ export function runStart(msgs, i) {
   return k
 }
 
+// 一次线性扫描：返回 Map<i, start>，同一个工具组里的每条共享同一个起点。
+// 以前对每条 tool 消息都调 runStart 往前扫，一个 k 条的组是 O(k²)。
+export function runStarts(msgs) {
+  const out = new Map()
+  let start = -1
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i]
+    if (m.role === 'tool') {
+      if (start < 0) start = i
+      out.set(i, start)
+      continue
+    }
+    // 工具轮之间夹的空正文 assistant（只有 tool_calls）仍属于同一组
+    if (start >= 0 && isGhostMsg(m)) continue
+    start = -1
+  }
+  return out
+}
+
 // 组内统计：条数 / 总字数 / 思考段数 / 编号范围
 export function runStats(msgs, start) {
   let n = 0, chars = 0, ms = 0, thinks = 0, from = 0, to = 0

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import NumberFlow from '@number-flow/react'
 import { stream, useLiveMsg } from './conversation/streamStore'
-import { isGhostMsg as isGhostM, neighborRole, runStart, runStats, thinkBefore } from './conversation/messageGroups'
+import { isGhostMsg as isGhostM, neighborRole, runStarts, runStats, thinkBefore } from './conversation/messageGroups'
 import { Sections } from './components/Markdown'
 import MessageCard from './components/MessageCard'
 import SysNote from './components/SysNote'
@@ -1154,9 +1154,11 @@ export default function App() {
   const toolMeta = useMemo(() => {
     const out = new Map()
     const byStart = new Map()
+    // 一次线性扫描拿到每条 tool 的组起点（以前对每条都往前扫，大工具组是 O(k²)）
+    const starts = runStarts(msgs)
     for (let i = 0; i < msgs.length; i++) {
       if (msgs[i].role !== 'tool') continue
-      const start = runStart(msgs, i)
+      const start = starts.get(i)
       let stats = byStart.get(start)
       if (!stats) { stats = runStats(msgs, start); byStart.set(start, stats) }
       out.set(i, { start, first: start === i, last: neighborRole(msgs, i + 1, 1) !== 'tool', stats, think: thinkBefore(msgs, i) })
