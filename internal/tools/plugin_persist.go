@@ -184,12 +184,39 @@ func (p *persistentProc) call(method string, params any) (json.RawMessage, error
 	id := p.nextID
 	ch := make(chan rpcResp, 1)
 	p.wait[id] = ch
+	stdin := p.stdin
+	// 写帧和登记在同一把锁里：两个并发 call 的 JSON 行不能交错。
+	// 大参数会跨多次 write 系统调用（> PIPE_BUF 时内核不保证原子），
+	// 以前写完就 unlock，并发写会把两行 JSON 搅在一起，插件直接解析失败。
+	// 写本身放 goroutine + select 超时：管道满时不能把锁永久占住。
+	msg, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := stdin.Write(append(msg, '\n'))
+		writeDone <- err
+	}()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			delete(p.wait, id)
+			p.mu.Unlock()
+			return nil, err
+		}
+	case <-time.After(p.timeout):
+		delete(p.wait, id)
+		p.dead = true
+		_ = stdin.Close() // 让上面卡住的 Write 退出，别把 goroutine 一起漏掉
+		p.mu.Unlock()
+		return nil, fmt.Errorf("写入超时（%s 管道未就绪）", p.timeout)
+	}
 	p.mu.Unlock()
 
-	msg, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-	if _, err := p.stdin.Write(append(msg, '\n')); err != nil {
-		return nil, err
-	}
+	// 所有返回路径都要清掉 wait 表项：超时/断开不清理会一直泄漏。
+	defer func() {
+		p.mu.Lock()
+		delete(p.wait, id)
+		p.mu.Unlock()
+	}()
 	select {
 	case resp, ok := <-ch:
 		if !ok {

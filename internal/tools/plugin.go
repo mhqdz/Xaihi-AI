@@ -10,10 +10,31 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 
 	"time"
 	"xaihi/internal/toolmeta"
 )
+
+// lockedBuf：一次性插件的 stdout/stderr 由 exec 的两个 goroutine 同时写，
+// 直接塞同一个 bytes.Buffer 是数据竞争。加锁后还能让 Wait 正常等输出收尾。
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
 
 // 外置插件：~/.data/xaihi/tools.d/*.json
 //   {
@@ -155,6 +176,17 @@ func pluginRun(m manifest) func(ctx context.Context, args map[string]any, env *E
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
+		// 自己的进程组：超时只杀直接子进程不够 —— 脚本 fork 出来的孙进程会继续
+		// 持有 stdout 管道，exec 的 I/O 复制等不到 EOF，Run() 实际返回远晚于超时。
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		// 兜底：万一有进程逃出进程组，最多再等 2s 就关掉管道，不让 Run() 挂死。
+		cmd.WaitDelay = 2 * time.Second
 		cmd.Env = append(os.Environ(), argEnv(m.Name, args)...) // 继承 HOME/PATH 等，再追加工具参数
 		for k, v := range m.Env {
 			cmd.Env = append(cmd.Env, k+"="+v)
@@ -163,7 +195,7 @@ func pluginRun(m manifest) func(ctx context.Context, args map[string]any, env *E
 		if b, err := json.Marshal(map[string]any{"tool": m.Name, "args": args}); err == nil {
 			cmd.Stdin = bytes.NewReader(b)
 		}
-		var buf bytes.Buffer
+		var buf lockedBuf
 		cmd.Stdout, cmd.Stderr = &buf, &buf
 		runErr := cmd.Run()
 		out := buf.String()
