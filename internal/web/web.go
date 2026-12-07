@@ -887,21 +887,32 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// 每轮的可变状态（回调、预算、来源）全部放 Turn。
 	// 以前直接改 `s.a` 的字段，并发请求会互相覆盖，而且会把进程级实例改脏。
 	set := config.LoadSettings()
+	// 先读会话记录：请求不带 profile 时要回落到它。
+	// 以前只看 in.Profile，第二轮请求省略 profile 就退回服务启动时的默认模型/人格。
+	var existing *store.Conversation
+	if id := strings.TrimSpace(in.ConvID); id != "" {
+		if c, err := s.st.Get(id); err == nil {
+			existing = c
+		}
+	}
+	profName := strings.TrimSpace(in.Profile)
+	if profName == "" && existing != nil {
+		profName = existing.Profile
+	}
 	ag := s.a
-	if in.Profile != "" {
-		if prof, ok := config.GetProfile(in.Profile); ok {
+	if profName != "" {
+		if prof, ok := config.GetProfile(profName); ok {
+			ag = s.agentFor(prof)
 			// 记住：下次这个会话不带 profile 也用同一个配置。
-			// 之前只在内存里换，前端一忘就退回服务默认。
 			// 只记配置名。思考强度是"这一轮"的意图，不落盘：
 			// 落了就变成"这个会话永远 high"，下次问简单问题还得手动改回来。
-			if c, err := s.st.Get(in.ConvID); err == nil && c.Profile != in.Profile {
-				c.Profile = in.Profile
-				_ = s.st.Save(c)
+			if existing != nil && existing.Profile != profName {
+				existing.Profile = profName
+				_ = s.st.Save(existing)
 			}
-			ag = s.agentFor(prof)
 		} else {
 			// 配置被改名/删除后，前端还拿着旧名字：静默回退到服务默认，但留条日志
-			logx.Warn("chat.profile_missing name=%s conv=%s", in.Profile, in.ConvID)
+			logx.Warn("chat.profile_missing name=%s conv=%s", profName, in.ConvID)
 		}
 	}
 	// 图片能力守卫：profile 声明 input 里没有 image 就直接拒，
@@ -915,6 +926,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		logx.Error("chat.error conv=%s err=%v", in.ConvID, err)
 		send("error", map[string]string{"error": err.Error()})
 		return
+	}
+	// 新建会话时把这一轮用的 profile 记下来：下次不带 profile 才有得回落。
+	if profName != "" && c.Profile == "" {
+		c.Profile = profName
 	}
 	// 会话一建立就先落盘：即使这一轮被中断，会话本身与用户消息也不会丢。
 	// 这里必须检查错误：新建会话时 ID 是 Save 分配的，写不进去 c.ID 就是空串 ——

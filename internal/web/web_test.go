@@ -459,3 +459,82 @@ func msgsOf(t *testing.T, st *store.JSONStore, id string) []store.Message {
 	}
 	return c.Messages
 }
+
+// F-9：请求不带 profile 时，要回落到会话记录里的 profile，而不是服务默认。
+func TestChatFallsBackToConvProfile(t *testing.T) {
+	var mu sync.Mutex
+	var models []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		models = append(models, body.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	cfg := config.Default()
+	cfg.BaseURL = up.URL
+	cfg.Model = "fake"
+	cfg.DataDir = t.TempDir()
+	t.Setenv("XAIHI_PROFILES", filepath.Join(t.TempDir(), "profiles.json"))
+	st, err := store.NewJSON(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := config.Profile{Name: "test", BaseURL: up.URL, Model: "fake"}
+	s := New(cfg, agent.New(cfg, st, prof), st)
+	if err := config.UpsertProfile(config.Profile{Name: "a", BaseURL: up.URL, Model: "model-a",
+		ContextWindow: 8192, Input: []string{"text"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, jsonReq("POST", "/api/chat", `{"text":"一","profile":"a"}`))
+	convID := convIDFromSSE(rec.Body.String())
+	if convID == "" {
+		t.Fatalf("没有拿到 conv_id: %s", rec.Body.String())
+	}
+	c, err := st.Get(convID)
+	if err != nil || c.Profile != "a" {
+		t.Fatalf("首轮应把 profile 记进会话: %+v %v", c, err)
+	}
+
+	// 第二轮省略 profile
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, jsonReq("POST", "/api/chat", `{"conv_id":"`+convID+`","text":"二"}`))
+
+	mu.Lock()
+	got := append([]string{}, models...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("上游应收到两次请求，实际 %v", got)
+	}
+	if got[0] != "model-a" || got[1] != "model-a" {
+		t.Fatalf("第二轮应沿用会话记录的 profile（model-a），实际 %v", got)
+	}
+}
+
+func convIDFromSSE(body string) string {
+	for _, block := range strings.Split(body, "\n\n") {
+		if !strings.Contains(block, "event: meta") {
+			continue
+		}
+		for _, line := range strings.Split(block, "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var m map[string]string
+			if json.Unmarshal([]byte(line[6:]), &m) == nil {
+				return m["conv_id"]
+			}
+		}
+	}
+	return ""
+}
