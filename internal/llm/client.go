@@ -53,6 +53,10 @@ type ChatRequest struct {
 	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
 	// Strata 扩展：本轮思考的 token 预算（0=引擎默认，即不设上限）
 	ReasoningBudget int `json:"reasoning_budget_tokens,omitempty"`
+	// SessionID：这次请求属于哪个会话（配合 Client.SessionHeader 发头）。
+	// 放在请求里而不是 Client 上 —— Client 按 profile 共享，两个会话并发时
+	// 会互相覆盖，甚至把 A 的 id 发给 B 的请求。
+	SessionID string `json:"-"`
 }
 
 type Chunk struct {
@@ -81,11 +85,11 @@ type Client struct {
 	BaseURL string
 	APIKey  string
 	HTTP    *http.Client
-	// SessionHeader / SessionID：有些网关（比如 OpenCode Go）要求每个对话
-	// 带一个稳定的会话 id 做路由与缓存（头名如 x-opencode-session）。
+	// SessionHeader：有些网关（比如 OpenCode Go）要求每个对话带一个稳定的
+	// 会话 id 做路由与缓存（头名如 x-opencode-session）。头名由 profile 定，
+	// 头的**值**由每次请求的 ChatRequest.SessionID 给（见那里的注释）。
 	// SessionHeader 为空就不发 —— 普通上游不受影响。
 	SessionHeader string
-	SessionID     string
 	// Headers：额外固定头（由 profile 配），内置头优先，覆盖不了
 	Headers map[string]string
 	// reasoningField：上游实际用的思考字段名（reasoning_content / reasoning）。
@@ -174,7 +178,7 @@ func New(baseURL, apiKey string) *Client {
 // 连接建好了，但等响应头的时候对端把它掐了。这种失败重试是安全的：
 // 请求体还没被消费成一次推理，重发不会产生两次副作用。
 // 一旦开始读流就不再重试（那可能已经吐了一半内容，重来会让消息重复）。
-func (c *Client) post(ctx context.Context, body any) (*http.Response, error) {
+func (c *Client) post(ctx context.Context, body any, sessionID string) (*http.Response, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -207,8 +211,8 @@ func (c *Client) post(ctx context.Context, body any) (*http.Response, error) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", UserAgent)
-		if c.SessionHeader != "" && c.SessionID != "" {
-			req.Header.Set(c.SessionHeader, c.SessionID)
+		if c.SessionHeader != "" && sessionID != "" {
+			req.Header.Set(c.SessionHeader, sessionID)
 		}
 		if c.APIKey != "" {
 			req.Header.Set("Authorization", "Bearer "+c.APIKey)
@@ -301,7 +305,7 @@ func (c *Client) captureStats(u *usageLike, t *timingsLike) {
 // Stream 逐块返回增量；onChunk 返回错误即中止。
 func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk) error) error {
 	req.Stream = true
-	resp, err := c.post(ctx, req)
+	resp, err := c.post(ctx, req, req.SessionID)
 	if err != nil {
 		return err
 	}
@@ -360,7 +364,7 @@ func (c *Client) Stream(ctx context.Context, req ChatRequest, onChunk func(Chunk
 // Chat 非流式（P0 的 REPL 也用流式，这个留给测试和工具阶段）。
 func (c *Client) Chat(ctx context.Context, req ChatRequest) (string, error) {
 	req.Stream = false
-	resp, err := c.post(ctx, req)
+	resp, err := c.post(ctx, req, req.SessionID)
 	if err != nil {
 		return "", err
 	}
@@ -390,7 +394,7 @@ var _ = time.Second
 // StreamWithTools：带工具的流式请求；tool_calls 按 index 累积分片后返回。
 func (c *Client) StreamWithTools(ctx context.Context, req ChatRequest, onChunk func(Chunk) error, calls *[]ToolCall) error {
 	req.Stream = true
-	resp, err := c.post(ctx, req)
+	resp, err := c.post(ctx, req, req.SessionID)
 	if err != nil {
 		return err
 	}

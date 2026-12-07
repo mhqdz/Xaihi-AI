@@ -46,7 +46,7 @@ func TestPostRetries5xx(t *testing.T) {
 	}))
 	defer up.Close()
 	c := New(up.URL, "")
-	resp, err := c.post(context.Background(), map[string]string{"x": "y"})
+	resp, err := c.post(context.Background(), map[string]string{"x": "y"}, "")
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestPostNoRetry4xx(t *testing.T) {
 	}))
 	defer up.Close()
 	c := New(up.URL, "k")
-	resp, err := c.post(context.Background(), map[string]string{"x": "y"})
+	resp, err := c.post(context.Background(), map[string]string{"x": "y"}, "")
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
@@ -89,6 +89,30 @@ func TestRetryDelay(t *testing.T) {
 			if got < lo || got > hi {
 				t.Fatalf("retryDelay(%d) = %v，期望在 [%v, %v]", i, got, lo, hi)
 			}
+		}
+	}
+}
+
+// 会话 id 必须来自请求：Client 按 profile 共享，两个会话并发时
+// 放在 Client 上会互相覆盖，甚至把 A 的 id 发给 B 的请求。
+func TestSessionHeaderComesFromRequest(t *testing.T) {
+	var got string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Session")
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	c := New(up.URL, "")
+	c.SessionHeader = "X-Session"
+	// 同一个 Client 连发两个不同会话的请求
+	for _, id := range []string{"conv-1", "conv-2"} {
+		got = ""
+		_ = c.Stream(context.Background(), ChatRequest{Model: "m", SessionID: id}, func(Chunk) error { return nil })
+		if got != id {
+			t.Fatalf("会话 %s 的头应该是 %q，实际 %q", id, id, got)
 		}
 	}
 }

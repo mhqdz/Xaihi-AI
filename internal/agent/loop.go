@@ -199,7 +199,8 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 	c := t.Conv
 	// 会话 id 作为网关要的"稳定会话"（如 x-opencode-session）：
 	// 同一个会话每轮都带同一个值，跨轮才谈得上路由与提示缓存。
-	a.llm.SessionID = c.ID
+	// **放在请求里**而不是写共享的 llm.Client —— Agent 按 profile 缓存，
+	// 两个会话并发时会把 A 的 id 发给 B 的请求。
 	reg := tools.ForProfile(tools.Registry(), a.profile)
 	specs := tools.SchemaJSON(reg)
 
@@ -302,7 +303,8 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 			_ = a.st.UpdateMessage(convID64, pendingSeq, strings.TrimSpace(content.String()), reasoning.String(), reasonMs, status)
 		}
 		t.stage("generating")
-		err := a.llm.StreamWithTools(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, Tools: specs, MaxTokens: a.maxTokensOut(), ReasoningEffort: t.effort(a.reasoningEffort()), ReasoningBudget: a.reasoningBudgetParam()},
+		err := a.llm.StreamWithTools(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, Tools: specs, MaxTokens: a.maxTokensOut(),
+			ReasoningEffort: t.effort(a.reasoningEffort()), ReasoningBudget: a.reasoningBudgetParam(), SessionID: c.ID},
 			func(ch llm.Chunk) error {
 				if ch.Done {
 					return nil
