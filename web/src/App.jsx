@@ -15,8 +15,8 @@ import { useSettings } from './settings/useSettings'
 // 以前默认按回复渲染（大面板 + 大号思考），等发现没正文再缩成工具样式 ——
 // 视觉上就是"先胀一下再缩回去"。
 // 现在反过来：未知时按工具渲染（矮、折叠），**拿到正文才升级成回复**。
-function LiveBubble({ busy }) {
-  const live = useLiveMsg()
+function LiveBubble({ convId, busy }) {
+  const live = useLiveMsg(convId)
   const hasThink = !!(live && (live.reasoning || '').trim())
   const hasContent = !!(live && (live.content || '').trim())
   if (!hasThink && !hasContent && !busy) return null
@@ -246,9 +246,11 @@ export default function App() {
     !!th && (th.scrollHeight - th.scrollTop - th.clientHeight) <= tol
   const [inputH, setInputH] = useState(() => Number(localStorage.getItem('inputH')) || (typeof window !== 'undefined' && window.innerWidth < 1400 ? 52 : 92))
   const hDrag = useRef(null)
-  const abortRef = useRef(null)
-  const abortedRef = useRef(false)   // 用户主动中止；闭包里必须读 ref（state 会是旧值）
-  const [pendingTools, setPendingTools] = useState([])
+  // 中止/主动停止都按会话记：A、B 同时跑时，在 B 点停止不能把 A 的连接断掉
+  const abortByConv = useRef(new Map())      // conv key → AbortController
+  const abortedConvs = useRef(new Set())     // 用户主动中止过的 conv key（闭包里读 ref）
+  const [pendingTools, setPendingTools] = useState({})   // conv key → [正在执行的工具]
+  const [runningConvs, setRunningConvs] = useState(() => new Set())   // 正在跑的会话 key
   const [openRuns, setOpenRuns] = useState(() => new Set())   // 已展开的工具组（默认全收拢）  // 正在执行的工具（tool_start 到 tool 之间）
   const [readingSeq, setReadingSeq] = useState(0)   // 当前阅读位置的消息 seq（唯一事实来源）
   const [peek, setPeek] = useState({ open: false, idx: -1, top: 0 })
@@ -296,7 +298,38 @@ export default function App() {
   const [text, setText] = useState('')
   // 待发送的图片（data URL）。粘贴进输入框即可，发出去之后清空。
   const [pasteImgs, setPasteImgs] = useState([])
-  const [busy, setBusy] = useState(false)
+  // 运行态按会话索引：A 在后台跑，B 照样能发（以前 busy 是全局的，B 发不出去）
+  const pendingRunning = [...runningConvs].some(k => k.startsWith('pending:'))
+  const busy = convId ? runningConvs.has(String(convId)) : pendingRunning
+  const setRunning = (key, on) => setRunningConvs(prev => {
+    const k = String(key)
+    if (prev.has(k) === on) return prev
+    const n = new Set(prev)
+    if (on) n.add(k); else n.delete(k)
+    return n
+  })
+  const migrateRunning = (from, to) => setRunningConvs(prev => {
+    const a = String(from), b = String(to)
+    if (!prev.has(a) && !prev.has(b)) return prev
+    const n = new Set(prev)
+    n.delete(a); n.add(b)
+    return n
+  })
+  const pendingOf = (key) => pendingTools[String(key)] || []
+  const setPending = (key, fn) => setPendingTools(prev => {
+    const k = String(key)
+    const cur = prev[k] || []
+    const next = typeof fn === 'function' ? fn(cur) : fn
+    if (next === cur) return prev
+    return { ...prev, [k]: next }
+  })
+  const migratePending = (from, to) => setPendingTools(prev => {
+    const a = String(from), b = String(to)
+    if (!prev[a]) return prev
+    const n = { ...prev, [b]: prev[a] }
+    delete n[a]
+    return n
+  })
   const [sending, setSending] = useState(false)     // 点了发送/插话，等后端确认接上（按钮换成转圈）
   const [stopping, setStopping] = useState(false)   // 点了中止，等这一轮收尾（按钮换成转圈，不可点）
   const [syncing, setSyncing] = useState(false)
@@ -363,10 +396,11 @@ export default function App() {
   const stop = () => {
     if (stopping || sending) return
     setStopping(true)                       // 收尾完成（busy 落定）才会解除，见下方 effect
+    const key = String(convId)
     if (convId) fetch('/api/conv/' + convId + '/stop', { method: 'POST' }).catch(() => {})
-    abortRef.current?.abort()
-    abortRef.current = null
-    abortedRef.current = true
+    abortByConv.current.get(key)?.abort()
+    abortByConv.current.delete(key)
+    abortedConvs.current.add(key)
     setStatus('已停止（已保留已生成的内容）')
   }
 
@@ -671,6 +705,26 @@ export default function App() {
   useEffect(() => { localStorage.setItem('effort', effort) }, [effort])
   // 中止的转圈：busy 落定就收起（正常 1s 内），15s 兜底防止后端卡住时一直转
   useEffect(() => { if (!busy) setStopping(false) }, [busy])
+  // 运行态校准：后台会话在用户切走后结束（没人 attach 收尾）时，
+  // 这里跟 /api/running 对一次，别让按钮/状态一直以为它还在跑。
+  useEffect(() => {
+    if (runningConvs.size === 0) return
+    let stop = false
+    const tick = async () => {
+      const ids = await api('/api/running').catch(() => null)
+      if (stop || !ids) return
+      const live = new Set((ids || []).map(String))
+      setRunningConvs(prev => {
+        const next = new Set()
+        for (const k of prev) if (k.startsWith('pending:') || live.has(k)) next.add(k)
+        let same = next.size === prev.size
+        if (same) for (const k of prev) if (!next.has(k)) { same = false; break }
+        return same ? prev : next
+      })
+    }
+    const t = setInterval(tick, 5000)
+    return () => { stop = true; clearInterval(t) }
+  }, [runningConvs.size])
   useEffect(() => {
     if (!stopping) return
     const t = setTimeout(() => setStopping(false), 15000)
@@ -758,7 +812,7 @@ export default function App() {
   const openConv = async (id) => {
     // 展开态按"组下标"记，换会话必须清（否则 A 会话展开的组会让 B 会话同一个下标的组也展开）
     if (String(convIdRef.current || '') !== String(id || '')) setOpenRuns(new Set())
-    stream.clear()   // 丢掉上一个会话残留的实时缓冲（结束/切换时不能留"生成中…"幽灵气泡）
+    // 不再清全局流：实时缓冲按会话 key 分开，切走不能把别的会话的气泡清掉
     convIdRef.current = id
     setConvId(id)
     // 竖屏：抽屉是浮层，选完会话要收起来（否则遮住正文）
@@ -771,7 +825,8 @@ export default function App() {
     // 请求期间用户可能已经点到别的会话了。不校验的话，慢的那个响应后到，
     // 会把它的消息画到当前会话上（URL 是 B、内容却是 A）。
     if (convIdRef.current !== id) return
-    setMsgs(normalize(c.messages || [])); setTitle(c.title || '会话')
+    const list = normalize(c.messages || [])
+    setMsgs(list); setTitle(c.title || '会话')
     setPage(c.page || null)
     scrollToBottom()   // 进入会话定位到最新消息
       loadCtx(id)
@@ -780,10 +835,24 @@ export default function App() {
     // 只有真的在跑才去接续传流；否则后端会回 404（控制台里那条红字），纯噪声
     const runningNow = ((await api('/api/running').catch(() => [])) || []).includes(String(id))
     if (convIdRef.current !== id) return   // 同上：别把已经切走的会话接上流
-    // 后端在跑就先把 busy 立起来：attachStream 可能接不上（流被别的页面消费了），
+    // 后端在跑就先把运行态立起来：attachStream 可能接不上（流被别的页面消费了），
     // 但"正在运行"是事实，按钮必须显示成"中止"，否则用户以为没在跑。
-    if (runningNow) { setBusy(true); attachStream(id) }
-    else setBusy(false)
+    if (runningNow) { setRunning(id, true); attachStream(id, countTurnTools(list)) }
+    else setRunning(id, false)
+  }
+
+  // 本回合已经出现在 msgs 里的工具卡数量：续传从 from=0 重放时要跳过它们，
+  // 否则刷新/断线重连会把同一批工具卡再画一遍。
+  const countTurnTools = (list) => {
+    let lastUser = -1
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].role === 'user') { lastUser = i; break }
+    }
+    let n = 0
+    for (let i = lastUser + 1; i < list.length; i++) {
+      if (list[i].role === 'tool') n++
+    }
+    return n
   }
 
 
@@ -801,42 +870,51 @@ export default function App() {
     return Math.max(1, Math.min(12, g)) + 'px'
   })()
 
-  const attachStream = async (id) => {
+  // baseline：msgs 里已经有的本回合工具卡数量（刷新/重连从 from=0 重放时跳过）
+  const attachStream = async (id, baseline = 0) => {
     const sleep = (ms) => new Promise(r => setTimeout(r, ms))
     const running = async () => ((await api('/api/running').catch(() => [])) || []).includes(String(id))
+    const key = String(id)
     let live = { role: 'assistant', content: '', reasoning: '', at: now(), seq: 0 }
     let pushTimer = null
     let done = false
+    // 重放去重：job 缓冲每次从 from=0 重放整轮。已经渲染过的工具事件按"出现次数"
+    // 跳过 —— 同一轮里同一个 (name,args) 可能真的被调用两次，按内容去重会误杀。
+    let toolSeen = baseline
+    let toolReplayed = 0
     const push = () => {
       if (pushTimer || done) return
-      pushTimer = setTimeout(() => { pushTimer = null; if (!done) stream.set({ ...live }) }, 80)
+      pushTimer = setTimeout(() => { pushTimer = null; if (!done) stream.set(key, { ...live }) }, 80)
     }
+    const viewing = () => convIdRef.current === id
     const finish = async (msg) => {
-      setPendingTools([])
+      setPending(key, [])
       if (done) return
       done = true
       const cc = await api('/api/conv/' + id).catch(() => null)
-      if (cc && convIdRef.current === id) {
+      if (cc && viewing()) {
         setMsgs(normalize(cc.messages || []))
         if (isAtBottom()) scrollToBottom()   // 用户没在底部就别把他拽回去
       }
       if (pushTimer) { clearTimeout(pushTimer); pushTimer = null }
-      stream.clear()
-      setSyncing(false); setBusy(false); setStatus(msg || '已同步'); refresh()
+      stream.clear(key)
+      setSyncing(false); setRunning(key, false); setStatus(msg || '已同步'); refresh()
     }
+    setPending(key, [])
     for (let attempt = 0; attempt < 60 && !done; attempt++) {
-      if (convIdRef.current !== id) return
+      if (!viewing()) return
       // 每次重连都从 ?from=0 重放整轮，所以必须先把已收到的内容清掉 ——
       // live 原来在循环外初始化，重连一次就会把前面收到的 delta 再累加一遍
-      // （"甲乙" 变成 "甲乙甲乙"）。刷新页面时是从零开始，看不出来；
+      // （"甲乙" 变成"甲乙甲乙"）。刷新页面时是从零开始，看不出来；
       // 断线重连（网络抖动、切网络）才会踩到。
       live = { role: 'assistant', content: '', reasoning: '', at: now(), seq: 0 }
-      stream.clear()
+      stream.clear(key)
+      toolReplayed = 0
       let resp = null
       try {
         resp = await fetch('/api/conv/' + id + '/stream?from=0')
       } catch (e) {
-        if (convIdRef.current !== id) return
+        if (!viewing()) return
         await sleep(800); continue              // 网络抖动 / 连接被断 → 重连
       }
       if (!resp.ok) {
@@ -845,31 +923,39 @@ export default function App() {
       }
       const reader = resp.body.getReader(); const dec = new TextDecoder()
       let buf = ''
-      setBusy(true)   // 刷新后仍能反映"运行中"（状态从后端流推断）
+      setRunning(key, true)   // 刷新后仍能反映"运行中"（状态从后端流推断）
       const guard = setInterval(async () => { if (!done && !(await running())) finish('已同步') }, 2500)
       try {
         await pumpSSE(reader, (ev, d) => {
-            if (ev === 'stage') { setStage(d.stage || '') }
+            if (ev === 'stage') { if (viewing()) setStage(d.stage || '') }
             else if (ev === 'seq') { live.seq = d.seq; push() }
             else if (ev === 'reasoning') { live.reasoning += d.text || ''; push() }
             else if (ev === 'delta') { live.content += d.text || ''; push() }
             else if (ev === 'tool_start') {
-              setPendingTools(p => [...p, { id: Math.random().toString(36).slice(2), name: d.name, args: d.args, t0: Date.now() }])
+              setPending(key, p => [...p, { id: Math.random().toString(36).slice(2), name: d.name, args: d.args, t0: Date.now() }])
             }
             else if (ev === 'tool') {
-              setPendingTools(p => { const key = d.name + '|' + (d.args || ''); const k = p.findIndex(x => x.name + '|' + (x.args || '') === key); return k >= 0 ? p.filter((_, idx) => idx !== k) : p.slice(1) })
+              setPending(key, p => { const k = d.name + '|' + (d.args || ''); const i = p.findIndex(x => x.name + '|' + (x.args || '') === k); return i >= 0 ? p.filter((_, j) => j !== i) : p.slice(1) })
               const doneLive = { ...live }
               live = { role: 'assistant', content: '', reasoning: '', tools: [], at: now(), seq: 0 }
-              setMsgs(m => [...m.filter(x => !x.__live), doneLive,
-                { role: 'tool', toolName: d.name, toolArgs: d.args, content: d.text || '', ms: d.ms || 0, at: now(), __liveTool: true }])
-              stream.clear()
+              if (toolReplayed < toolSeen) {
+                // 这次重放里的事件之前已经画过：跳过，不重复 append
+                toolReplayed++
+              } else {
+                toolSeen++
+                if (viewing()) {
+                  setMsgs(m => [...m.filter(x => !x.__live), doneLive,
+                    { role: 'tool', toolName: d.name, toolArgs: d.args, content: d.text || '', ms: d.ms || 0, at: now(), __liveTool: true }])
+                }
+              }
+              stream.clear(key)
             }
               else if (ev === 'usage') { if (d.tps > 0) setTps(d.tps) }
         })
       } catch (e) {
         /* 读流中断：下面按运行状态决定重连还是收尾 */
       } finally { clearInterval(guard) }
-      if (convIdRef.current !== id) return
+      if (!viewing()) return
       if (await running()) { await sleep(600); continue }     // 服务端提前关流 → 重连
       await finish('已同步'); return
     }
@@ -912,18 +998,44 @@ export default function App() {
   }
 
   const sendText = async (t, imgs = []) => {
-    if ((!t && !imgs.length) || busy) return; setBusy(true); setStatus(''); setSecs(null); abortedRef.current = false
+    if ((!t && !imgs.length) || busy) return
+    setStatus(''); setSecs(null)
     const ac = new AbortController()
-    abortRef.current = ac
+    // 这条流属于哪个会话：新会话先挂临时 key，meta 到了再迁到真实 id
+    let cur = convId ? String(convId) : 'pending:' + Math.random().toString(36).slice(2)
+    abortedConvs.current.delete(cur)
+    abortByConv.current.set(cur, ac)
+    setRunning(cur, true)
     setMsgs(m => [...m, { role: 'user', content: t, images: imgs, at: now() }])
     scrollToBottom()   // 发送后回到最新位置
-    let cur = convId
     let ended = false        // 收流后置 true：节流里没落地的 push 不许再改写缓冲
     let pushTimer = null
+    let handedOff = false    // 流断了转给 attachStream：finally 不能再把它的运行态清掉
+    // 这条流是不是"当前正在看的会话"：不是的话只更新按会话存的运行态，
+    // 绝不往 msgs 里 append（否则 A 的工具卡会跑到 B 的正文里）
+    const viewing = () => convIdRef.current === cur || (convIdRef.current == null && cur.startsWith('pending:'))
+    // 新会话的临时 key → 真实 id：流、运行态、执行中的工具一起迁过去
+    const migrate = (to) => {
+      if (!to || to === cur) return
+      const wasNew = convIdRef.current == null
+      stream.move(cur, to)
+      migrateRunning(cur, to)
+      migratePending(cur, to)
+      if (abortByConv.current.has(cur)) {
+        abortByConv.current.set(to, abortByConv.current.get(cur))
+        abortByConv.current.delete(cur)
+      }
+      cur = to
+      if (wasNew) {
+        convIdRef.current = to
+        setConvId(to)
+        history.replaceState(null, '', '?conv=' + to)   // A：新会话也写进 URL
+      }
+    }
     try {
       const resp = await fetch('/api/chat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conv_id: cur || '', text: t, images: imgs, profile,
+        body: JSON.stringify({ conv_id: convId || '', text: t, images: imgs, profile,
           reasoning_effort: effort }),
         signal: ac.signal,
       })
@@ -932,13 +1044,12 @@ export default function App() {
       let buf = '', asst = { role: 'assistant', content: '', reasoning: '', at: now() }
       const push = () => {
         if (pushTimer || ended) return
-        pushTimer = setTimeout(() => { pushTimer = null; if (!ended) stream.set({ ...asst }) }, 80)
+        pushTimer = setTimeout(() => { pushTimer = null; if (!ended) stream.set(cur, { ...asst }) }, 80)
       }
       await pumpSSE(reader, (ev, d) => {
           if (ev === 'meta') {
-            cur = d.conv_id; setConvId(cur)
-            if (cur) history.replaceState(null, '', '?conv=' + cur)   // A：新会话也写进 URL
-            if (d.title) setTitle(d.title)
+            migrate(String(d.conv_id || ''))
+            if (viewing() && d.title) setTitle(d.title)
           }
           else if (ev === 'reasoning') {
             if (!asst._r0) asst._r0 = Date.now()
@@ -948,51 +1059,62 @@ export default function App() {
           }
           else if (ev === 'delta') { asst.content += d.text || ''; push() }
           else if (ev === 'tool_start') {
-            setPendingTools(p => [...p, { id: Math.random().toString(36).slice(2), name: d.name, args: d.args, t0: Date.now() }])
+            setPending(cur, p => [...p, { id: Math.random().toString(36).slice(2), name: d.name, args: d.args, t0: Date.now() }])
           }
           else if (ev === 'tool') {
             // 当前轮定稿（保留正文/思考），工具结果单独成气泡，再开新一轮，避免"只看到一块"
-            setPendingTools(p => { const key = d.name + '|' + (d.args || ''); const k = p.findIndex(x => x.name + '|' + (x.args || '') === key); return k >= 0 ? p.filter((_, idx) => idx !== k) : p.slice(1) })
+            setPending(cur, p => { const k = d.name + '|' + (d.args || ''); const i = p.findIndex(x => x.name + '|' + (x.args || '') === k); return i >= 0 ? p.filter((_, j) => j !== i) : p.slice(1) })
             const doneAsst = { ...asst }
             asst = { role: 'assistant', content: '', reasoning: '', at: now() }
-            setMsgs(m => [...m.filter(x => !x.__live), doneAsst,
-              { role: 'tool', toolName: d.name, toolArgs: d.args, content: d.text || '', ms: d.ms || 0, at: now(), __liveTool: true }])
-            stream.clear()
+            if (viewing()) {
+              setMsgs(m => [...m.filter(x => !x.__live), doneAsst,
+                { role: 'tool', toolName: d.name, toolArgs: d.args, content: d.text || '', ms: d.ms || 0, at: now(), __liveTool: true }])
+            }
+            stream.clear(cur)
           }
           else if (ev === 'error') { asst.content += '\n✗ ' + (d.error || ''); push() }
-          else if (ev === 'interject') { setStatus('模型已收到插话：' + (d.text || '').slice(0, 30)) }
-          else if (ev === 'done') { setSecs(d.secs); setStatus(`完成 · ${(d.secs || 0).toFixed(1)}s`) }
+          else if (ev === 'interject') { if (viewing()) setStatus('模型已收到插话：' + (d.text || '').slice(0, 30)) }
+          else if (ev === 'done') { setSecs(d.secs); if (viewing()) setStatus(`完成 · ${(d.secs || 0).toFixed(1)}s`) }
             else if (ev === 'usage') { if (d.tps > 0) setTps(d.tps) }
       })
       // 收流即定稿：先停掉节流里还没落地的 push，否则它会在 clear 之后把旧内容塞回缓冲
       //（表现：正文已落库，底下却多一个"生成中…"的幽灵气泡）
       ended = true
       if (pushTimer) { clearTimeout(pushTimer); pushTimer = null }
-      stream.clear()
-      await refresh(); if (cur) await openConv(cur)
+      stream.clear(cur)
+      await refresh()
+      if (viewing() && !cur.startsWith('pending:')) await openConv(cur)
     } catch (e) {
         // 不是用户主动停：若后端仍在跑，说明只是流断了 → 重新接上（而不是假装结束）
-        if (!abortedRef.current && cur) {
+        if (!abortedConvs.current.has(cur) && cur && !cur.startsWith('pending:')) {
           const rr = await api('/api/running').catch(() => [])
           if ((rr || []).includes(String(cur))) {
+            handedOff = true
             setStatus('连接断开，正在重连…')
-            await attachStream(cur)
+            await attachStream(cur, countTurnTools(msgsRef.current))
             return
           }
         }
       if (e.name === 'AbortError') {
         setStatus('已停止')
-        if (cur) { const cc = await api('/api/conv/' + cur).catch(() => null); if (cc) { setMsgs(normalize(cc.messages || [])); scrollToBottom() } }
+        if (cur && !cur.startsWith('pending:')) {
+          const cc = await api('/api/conv/' + cur).catch(() => null)
+          if (cc && viewing()) { setMsgs(normalize(cc.messages || [])); scrollToBottom() }
+        }
       }
       else setStatus('✗ ' + e.message + '（可重试）')
     } finally {
-      abortRef.current = null
+      abortByConv.current.delete(cur)
       ended = true
       setSending(false)
       setStopping(false)
       if (pushTimer) { clearTimeout(pushTimer); pushTimer = null }
-      stream.clear()
-      setBusy(false); refresh(); loadCtx(cur)   // 中断/报错也刷新列表，避免会话"看不见"
+      if (!handedOff) {
+        stream.clear(cur)
+        setRunning(cur, false)
+      }
+      refresh()
+      if (cur && !cur.startsWith('pending:')) loadCtx(cur)   // 中断/报错也刷新列表，避免会话"看不见"
     }
   }
 
@@ -1267,8 +1389,8 @@ export default function App() {
                   if (isSysNote(m)) return <SysNote key={i} m={m} seq={seq} />
                   return <MessageCard key={i} m={m} seq={seq} onCollapse={collapseMsg} />
                 })}
-                <LiveBubble busy={busy} />
-                {pendingTools.map(p => (
+                <LiveBubble convId={convId} busy={busy} />
+                {pendingOf(convId).map(p => (
                   <div key={p.id} className="msg ef-panel cut-tl tool pending-tool">
                     <div>
                       <div className="mhead">
