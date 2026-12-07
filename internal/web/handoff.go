@@ -77,13 +77,14 @@ func (s *Server) runTurn(ctx context.Context, conv int64, text, origin string) e
 		return err
 	}
 	prof := s.profileOf(c)
-	ag := agent.New(s.cfg, s.st, prof)
+	ag := s.agentFor(prof)
+	turn := agent.NewTurn(c)
+	turn.MsgOrigin = origin
+	turn.OnStats = func(llm.Stats) {}
 	if set := config.LoadSettings(); set.ToolRoundsEnabled {
-		ag.MaxRounds = set.ToolRounds
+		turn.MaxRounds = set.ToolRounds
 	}
-	ag.OnStats = func(llm.Stats) {}
-	ag.MsgOrigin = origin
-	err = ag.SendWithTools(ctx, c, text, nil, func(string, string) {}, func(string, string, any, int64) {})
+	err = ag.SendWithTools(ctx, turn, text, nil, func(string, string) {}, func(string, string, any, int64) {})
 	_ = s.st.Save(c)
 	return err
 }
@@ -101,17 +102,18 @@ func (s *Server) runChild(ctx context.Context, parent int64, profileName, card s
 	if err := s.st.Save(c); err != nil {
 		return 0, "", err
 	}
-	ag := agent.New(s.cfg, s.st, prof)
-	ag.MsgOrigin = "handoff"
+	ag := s.agentFor(prof)
 	card = humanCard(card)
-	ag.MaxRounds = maxRounds
-	ag.SpawnTask = nil // 子会话不能再派发任务（天然两层）
-	ag.FailTask = func(reason, evidence string) (string, error) {
+	turn := agent.NewTurn(c)
+	turn.MsgOrigin = "handoff"
+	turn.MaxRounds = maxRounds
+	turn.SpawnTask = nil // 子会话不能再派发任务（天然两层）
+	turn.FailTask = func(reason, evidence string) (string, error) {
 		_ = os.WriteFile(filepath.Join(os.TempDir(), fmt.Sprintf("xaihi-child-%s.fail", c.ID)),
 			[]byte(reason+"\n"+evidence), 0o644)
 		return "已记录失败事实", nil
 	}
-	err := ag.SendWithTools(ctx, c, card, nil, func(string, string) {}, func(string, string, any, int64) {})
+	err := ag.SendWithTools(ctx, turn, card, nil, func(string, string) {}, func(string, string, any, int64) {})
 	_ = s.st.Save(c)
 	id, _ := strconv.ParseInt(c.ID, 10, 64)
 	last := ""

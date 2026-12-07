@@ -88,6 +88,26 @@ type Hooks struct {
 `injectClock` / `maybeSummarize` / `buildSurface` 三处挪进去，行为不变、测试全绿；
 之后再考虑让工具或插件在 `PreStep` 里注册。
 
+### 已完成（2026-12-07）：Agent/Turn 拆分
+
+先做了最疼的一半——不是钩子，而是**把每轮状态从 Agent 上摘掉**：
+
+- `Agent` 只剩 `cfg / llm / st / profile / mem / wiki`，不可变；
+- 新增 `internal/agent/turn.go`：`Turn` 持有 `Conv / MaxRounds / MsgOrigin / Effort /
+  Drain / OnInterject / OnStats / OnToolStart / OnStage / OnSeq / SpawnTask / FailTask`；
+- `SendWithTools(ctx, turn, text, images, onDelta, onTool)`，会话从 `turn.Conv` 拿；
+- `web` 层不再改写 `s.a`（以前 `ag := s.a; ag.OnStats = ...` 会互相覆盖），
+  改为 `s.agentFor(prof)` 按 profile 缓存（`internal/web/agents.go`，带 profile 指纹，
+  改设置后自动重建，不用重启）；
+- 思考强度覆盖从"改 profile"移到 `Turn.Effort`，避免临时改强度把缓存打散。
+
+**顺带修掉的真实缺陷**：`s.a` 是进程级共享实例，两个并发请求（没带 profile 的那条路）
+会互相覆盖回调和 `MaxRounds`；`llm.SessionID` 也是每轮写到共享 client 上。
+现在 Agent 不可变，这些问题在结构上不存在了。
+
+**还没做**：钩子化（`PreRequest/PreStep/PostTool`）、把 `buildSurface/maybeSummarize`
+挪进去。等真有第三个注入需求时再做，避免提前抽象。
+
 
 ## 五、其他待办
 - 工具说明再压缩（`recall` 649 字符 → ~200）以省上下文。

@@ -149,16 +149,14 @@ func (a *Agent) compactAtOld() int {
 
 // flushInterjects：把队列中尚未消费的插话落库（作为 user 消息）。
 // 场景：本轮没有工具轮次可插入，插话没有机会被 Drain ✓ 不落库就会丢/延迟到下一次请求。
-func (a *Agent) flushInterjects(c *store.Conversation) {
-	if a.Drain == nil {
-		return
-	}
+func (a *Agent) flushInterjects(t *Turn) {
+	c := t.Conv
 	n := 0
-	for _, t := range a.Drain() {
-		if strings.TrimSpace(t) == "" {
+	for _, text := range t.drainInterjects() {
+		if strings.TrimSpace(text) == "" {
 			continue
 		}
-		c.Messages = append(c.Messages, store.Message{Role: "user", Content: t})
+		c.Messages = append(c.Messages, store.Message{Role: "user", Content: text})
 		n++
 	}
 	if n > 0 {
@@ -196,15 +194,16 @@ func (a *Agent) buildSystem(c *store.Conversation, memText string) string {
 // images：用户随消息附带的图片（data URL）。挂到那条 user 消息上，
 // 进入请求时由 toWire 拼成多模态 content；之后按现有的"只保留最后一张图"
 // 规则，更早的会被剥成文字占位（压缩先不做，先跑通）。
-func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text string, images []string,
+func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images []string,
 	onDelta func(content, reasoning string), onTool func(name, args string, result any, ms int64)) error {
+	c := t.Conv
 	// 会话 id 作为网关要的"稳定会话"（如 x-opencode-session）：
 	// 同一个会话每轮都带同一个值，跨轮才谈得上路由与提示缓存。
 	a.llm.SessionID = c.ID
 	reg := tools.ForProfile(tools.Registry(), a.profile)
 	specs := tools.SchemaJSON(reg)
 
-	c.Messages = append(c.Messages, store.Message{Role: "user", Content: text, Origin: a.MsgOrigin, Images: images})
+	c.Messages = append(c.Messages, store.Message{Role: "user", Content: text, Origin: t.origin(), Images: images})
 	if c.Title == "新会话" || c.Title == "" {
 		t := strings.TrimSpace(text)
 		if r := []rune(t); len(r) > 24 {
@@ -219,23 +218,16 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 		return fmt.Errorf("保存用户消息失败：%w", err)
 	}
 
-	limit := a.MaxRounds
-	if limit <= 0 {
-		limit = int(^uint(0) >> 1) // 关闭限制 = 不设上限（由用户自行掌控）
-	}
+	limit := t.maxRounds()
 	lastSig, sameCallStreak := "", 0
 	for round := 0; round < limit; round++ {
 		// 中途插话：把用户新消息插进本轮上下文（模型这一轮就能看到）
-		if a.Drain != nil {
-			for _, t := range a.Drain() {
-				if strings.TrimSpace(t) == "" {
-					continue
-				}
-				c.Messages = append(c.Messages, store.Message{Role: "user", Content: t})
-				if a.OnInterject != nil {
-					a.OnInterject(t)
-				}
+		for _, text := range t.drainInterjects() {
+			if strings.TrimSpace(text) == "" {
+				continue
 			}
+			c.Messages = append(c.Messages, store.Message{Role: "user", Content: text})
+			t.interject(text)
 		}
 		// 超阈值就先做一次摘要压缩（带检查点），再走轻量裁剪兜底
 		keep := a.profile.KeepMessages
@@ -245,13 +237,11 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 		// 只有真会压缩时才报 compacting。原来是无条件发，于是每轮都闪一下
 		// 「压缩中…（上下文超阈值，正在写摘要）」—— 新会话离阈值还差得远，
 		// 这句话是假的（maybeSummarize 内部自己会判断阈值，直接返回）。
-		if a.willSummarize(c) && a.OnStage != nil {
-			a.OnStage("compacting")
+		if a.willSummarize(c) {
+			t.stage("compacting")
 		}
 		_ = a.maybeSummarize(ctx, c, keep)
-		if a.OnStage != nil {
-			a.OnStage("generating")
-		}
+		t.stage("generating")
 		beforeChars := 0
 		for _, m := range c.Messages {
 			beforeChars += wireLen(m.Content)
@@ -311,10 +301,8 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 			}
 			_ = a.st.UpdateMessage(convID64, pendingSeq, strings.TrimSpace(content.String()), reasoning.String(), reasonMs, status)
 		}
-		if a.OnStage != nil {
-			a.OnStage("generating")
-		}
-		err := a.llm.StreamWithTools(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, Tools: specs, MaxTokens: a.maxTokensOut(), ReasoningEffort: a.reasoningEffort(), ReasoningBudget: a.reasoningBudgetParam()},
+		t.stage("generating")
+		err := a.llm.StreamWithTools(ctx, llm.ChatRequest{Model: a.ModelID(), Messages: msgs, Tools: specs, MaxTokens: a.maxTokensOut(), ReasoningEffort: t.effort(a.reasoningEffort()), ReasoningBudget: a.reasoningBudgetParam()},
 			func(ch llm.Chunk) error {
 				if ch.Done {
 					return nil
@@ -332,9 +320,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 					if seq, e := a.st.InsertPending(convID64, "assistant"); e == nil {
 						pendingSeq = seq
 						lastFlush = time.Now()
-						if a.OnSeq != nil {
-							a.OnSeq(seq)
-						}
+						t.seq(seq)
 					}
 				}
 				if pendingSeq != 0 && time.Since(lastFlush) >= time.Second {
@@ -348,9 +334,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 			}, &calls)
 		// 收尾计时：这一轮结束（正常结束、只有 tool_calls、或被中断）时停表，
 		// 否则工具轮（没有 content 增量）会永远是 0 ✓
-		if a.OnStats != nil {
-			a.OnStats(a.llm.Stats())
-		}
+		t.stats(a.llm.Stats())
 		if reasonStart != 0 && reasonMs == 0 {
 			reasonMs = time.Now().UnixMilli() - reasonStart
 		}
@@ -379,7 +363,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 			if e := a.st.Save(c); e != nil { // 中断也要留住上下文（用户消息 / 已完成的工具轮次）
 				logx.Warn("中断后保存上下文失败 conv=%s: %v", c.ID, e)
 			}
-			a.flushInterjects(c)
+			a.flushInterjects(t)
 			return err
 		}
 		if len(calls) == 0 {
@@ -390,7 +374,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 			if err := a.st.Save(c); err != nil {
 				return err
 			}
-			a.flushInterjects(c) // 本轮没有工具轮次 → 未消费的插话落库，下轮可见
+			a.flushInterjects(t) // 本轮没有工具轮次 → 未消费的插话落库，下轮可见
 			return nil
 		}
 		// 跑飞检测：连续 3 轮调用完全相同的工具与参数 → 视为空转，收尾并说明
@@ -449,11 +433,9 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 				if args == nil {
 					args = map[string]any{}
 				}
-				if a.OnToolStart != nil {
-					a.OnToolStart(call.Function.Name, call.Function.Arguments)
-				}
+				t.toolStart(call.Function.Name, call.Function.Arguments)
 				t0 := time.Now()
-				res, err := spec.Run(ctx, args, &tools.Env{Messages: c.Messages, SpawnTask: a.SpawnTask, FailTask: a.FailTask,
+				res, err := spec.Run(ctx, args, &tools.Env{Messages: c.Messages, SpawnTask: t.SpawnTask, FailTask: t.FailTask,
 					Memory: a.mem, Wiki: a.wiki, ConvID: convIDOf(c)})
 				ms := time.Since(t0).Milliseconds()
 				toolMs[i] = ms
@@ -486,7 +468,7 @@ func (a *Agent) SendWithTools(ctx context.Context, c *store.Conversation, text s
 	if err := a.st.Save(c); err != nil {
 		return err
 	}
-	a.flushInterjects(c)
+	a.flushInterjects(t)
 	if onDelta != nil {
 		onDelta(note, "")
 	}

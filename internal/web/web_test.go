@@ -329,3 +329,26 @@ func TestChatRejectsImagesForTextOnlyProfile(t *testing.T) {
 		t.Fatalf("应该给出清楚的错误: %s", rec.Body.String())
 	}
 }
+
+// Agent 按 profile 缓存：同一个 profile 复用同一个实例，改了配置就换新的。
+// 这样每请求不再重读人格/重跑记忆迁移检查，并发请求也不会互相改写共享实例。
+func TestAgentForCachesByProfile(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	p := config.Profile{Name: "cachetest", Model: "m1", Tools: []string{"bash"}}
+	a1 := s.agentFor(p)
+	a2 := s.agentFor(p)
+	if a1 != a2 {
+		t.Fatal("同一 profile 应该复用同一个 Agent")
+	}
+	// 换模型 = 指纹变了 → 必须重建，否则改完设置要重启才生效
+	p2 := p
+	p2.Model = "m2"
+	if s.agentFor(p2) == a1 {
+		t.Fatal("profile 变了应该重建 Agent")
+	}
+	// 不同 profile 名字互不影响
+	other := config.Profile{Name: "cachetest2", Model: "m1", Tools: []string{"bash"}}
+	if s.agentFor(other) == a1 {
+		t.Fatal("不同 profile 不该共用同一个 Agent")
+	}
+}

@@ -36,6 +36,8 @@ type Server struct {
 	interject   map[string][]string
 	cfg         config.Config
 	a           *agent.Agent
+	agMu        sync.Mutex
+	agents      map[string]agentEntry // profile 名 → 缓存的 Agent（不可变，可并发共享）
 	st          store.Store
 	ho          *handoff.Manager
 	hst         *store.SQLiteStore
@@ -851,17 +853,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}()
 	defer close(stopBeat)
 
-	ag := s.a
+	// Agent 是不可变的（配置 + 依赖），按 profile 缓存复用；
+	// 每轮的可变状态（回调、预算、来源）全部放 Turn。
+	// 以前直接改 `s.a` 的字段，并发请求会互相覆盖，而且会把进程级实例改脏。
 	set := config.LoadSettings()
-	if set.ToolRoundsEnabled {
-		ag.MaxRounds = set.ToolRounds
-	}
-	if s.ho != nil && strings.TrimSpace(in.ConvID) != "" {
-		if pid, err := strconv.ParseInt(in.ConvID, 10, 64); err == nil {
-			ag.SpawnTask = func(kind string, card map[string]any) (int64, error) { return s.ho.Dispatch(pid, kind, card) }
-		}
-	}
-	ag.FailTask = func(reason, evidence string) (string, error) { return "（父会话无 handoff_fail）", nil }
+	ag := s.a
 	if in.Profile != "" {
 		if prof, ok := config.GetProfile(in.Profile); ok {
 			// 记住：下次这个会话不带 profile 也用同一个配置。
@@ -872,18 +868,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				c.Profile = in.Profile
 				_ = s.st.Save(c)
 			}
-			if e := strings.TrimSpace(in.ReasoningEffort); e != "" {
-				prof.ReasoningEffort = e
-			}
-			ag = agent.New(s.cfg, s.st, prof)
-			if s.ho != nil && strings.TrimSpace(in.ConvID) != "" {
-				if pid, err := strconv.ParseInt(in.ConvID, 10, 64); err == nil {
-					ag.SpawnTask = func(kind string, card map[string]any) (int64, error) { return s.ho.Dispatch(pid, kind, card) }
-				}
-			}
-			if set.ToolRoundsEnabled {
-				ag.MaxRounds = set.ToolRounds
-			}
+			ag = s.agentFor(prof)
 		} else {
 			// 配置被改名/删除后，前端还拿着旧名字：静默回退到服务默认，但留条日志
 			logx.Warn("chat.profile_missing name=%s conv=%s", in.Profile, in.ConvID)
@@ -894,12 +879,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if len(in.Images) > 0 && !hasImageInput(ag.Profile().Input) {
 		send("error", map[string]string{"error": "当前配置不支持图片输入（profile.input 没有 image）"})
 		return
-	}
-	ag.OnStats = func(st llm.Stats) {
-		send("usage", map[string]any{
-			"tps": st.PredictedPerSec, "completion": st.CompletionTokens,
-			"prompt": st.PromptTokens, "cached": st.CachedTokens,
-		})
 	}
 	c, err := ag.Conversation(in.ConvID)
 	if err != nil {
@@ -923,8 +902,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// 中途插话：本请求期间可被 /api/conv/<id>/interject 追加
 	convID := c.ID
-	ag.Drain = func() []string { return s.drainInterject(convID) }
-	ag.OnInterject = func(t string) { send("interject", map[string]string{"text": t}) }
 
 	// 后台任务：**不绑 r.Context()** —— 浏览器刷新/断开不会中断这一轮
 	ctx, cancel := context.WithCancel(context.Background())
@@ -952,13 +929,35 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}()
 	start := time.Now()
 	logx.Info("chat.start conv=%s profile=%s chars=%d images=%d", convID, ag.Profile().Name, len([]rune(in.Text)), len(in.Images))
-	ag.OnStage = func(stage string) { send("stage", map[string]string{"stage": stage}) }
+
+	// 本轮的全部可变状态都在 Turn 里（Agent 不再被改写）
+	turn := agent.NewTurn(c)
+	turn.Effort = strings.TrimSpace(in.ReasoningEffort)
+	if set.ToolRoundsEnabled {
+		turn.MaxRounds = set.ToolRounds
+	}
+	if s.ho != nil && strings.TrimSpace(in.ConvID) != "" {
+		if pid, err := strconv.ParseInt(in.ConvID, 10, 64); err == nil {
+			turn.SpawnTask = func(kind string, card map[string]any) (int64, error) { return s.ho.Dispatch(pid, kind, card) }
+		}
+	}
+	turn.FailTask = func(reason, evidence string) (string, error) { return "（父会话无 handoff_fail）", nil }
+	turn.OnStats = func(st llm.Stats) {
+		send("usage", map[string]any{
+			"tps": st.PredictedPerSec, "completion": st.CompletionTokens,
+			"prompt": st.PromptTokens, "cached": st.CachedTokens,
+		})
+	}
+	turn.OnStage = func(stage string) { send("stage", map[string]string{"stage": stage}) }
 	// 流式消息预分配到的 seq：前端可以把流式气泡挂到正确位置（不用等结束重拉）
-	ag.OnSeq = func(seq int) { send("seq", map[string]int{"seq": seq}) }
-	ag.OnToolStart = func(name, args string) {
+	turn.OnSeq = func(seq int) { send("seq", map[string]int{"seq": seq}) }
+	turn.OnToolStart = func(name, args string) {
 		send("tool_start", map[string]any{"name": name, "args": args})
 	}
-	err = ag.SendWithTools(ctx, c, in.Text, in.Images,
+	// 中途插话：本请求期间可被 /api/conv/<id>/interject 追加
+	turn.Drain = func() []string { return s.drainInterject(convID) }
+	turn.OnInterject = func(text string) { send("interject", map[string]string{"text": text}) }
+	err = ag.SendWithTools(ctx, turn, in.Text, in.Images,
 		func(content, reasoning string) {
 			if content != "" {
 				send("delta", map[string]string{"text": content})

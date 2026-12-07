@@ -1,6 +1,8 @@
 package store
 
 import (
+	"path/filepath"
+	"strconv"
 	"testing"
 
 	"xaihi/internal/llm"
@@ -117,5 +119,62 @@ func TestSQLiteNextIDsUnique(t *testing.T) {
 			t.Fatalf("重复 id: %s", c.ID)
 		}
 		seen[c.ID] = true
+	}
+}
+
+// 硬删会话必须把引用它的东西一起处理：
+// 钩子解绑（不删，可能还被外部脚本 trigger）、outbox 清掉、消息清掉。
+// 会话 1445 那起事故就是"删了会话，钩子还指着它"。
+func TestDeleteUnbindsHooksAndCleansRefs(t *testing.T) {
+	st, err := NewSQLite(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := &Conversation{Title: "要删的会话"}
+	if err := st.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(c.ID, 10, 64)
+
+	// 建最小的引用表（真实 DDL 在 hook 包/迁移里；这里只验证 Delete 的行为）
+	for _, ddl := range []string{
+		`CREATE TABLE IF NOT EXISTS hooks(name TEXT PRIMARY KEY, conv_id INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '', delivered_at TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT '', parent_conv INTEGER NOT NULL DEFAULT 0, child_conv INTEGER NOT NULL DEFAULT 0)`,
+	} {
+		if _, err := st.db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 挂一个钩子 + 一条 outbox
+	if _, err := st.db.Exec(`INSERT INTO hooks(name,conv_id,updated_at) VALUES('t-hook',?,'2026-01-01T00:00:00Z')`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO outbox(conv_id,origin,status,text,created_at) VALUES(?,'timer','pending','hi','2026-01-01T00:00:00Z')`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.Delete(c.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	var conv int64
+	_ = st.db.QueryRow(`SELECT conv_id FROM hooks WHERE name='t-hook'`).Scan(&conv)
+	if conv != 0 {
+		t.Errorf("钩子应该解绑成 0（收件箱），实际 %d", conv)
+	}
+	var n int
+	_ = st.db.QueryRow(`SELECT count(*) FROM outbox WHERE conv_id=?`, id).Scan(&n)
+	if n != 0 {
+		t.Errorf("outbox 应该清掉，还剩 %d", n)
+	}
+	_ = st.db.QueryRow(`SELECT count(*) FROM messages WHERE conv_id=?`, id).Scan(&n)
+	if n != 0 {
+		t.Errorf("messages 应该清掉，还剩 %d", n)
+	}
+	if _, err := st.Get(c.ID); err == nil {
+		t.Error("会话本体应该已经删掉")
 	}
 }

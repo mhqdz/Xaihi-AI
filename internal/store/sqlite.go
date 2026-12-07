@@ -321,21 +321,58 @@ func (s *SQLiteStore) Restore(id string) error {
 	return nil
 }
 
+// Delete：hard=false 只归档；hard=true 真删。
+//
+// 真删必须把"引用这个会话的东西"一起处理干净，否则会留下悬空引用。
+// 这不是理论问题：会话 1445 被删后，绑在它上面的钩子还指着它，
+// 触发时静默回落到收件箱 —— 谁都看不出来（见 docs/AUDIT 与 hook 迁移那段）。
+//
+// 引用方（改表结构时同步更新这里）：
+//
+//	messages.conv_id   会话内容         → 删
+//	outbox.conv_id     未投递的唤醒消息 → 删
+//	hooks.conv_id      钩子绑定的会话   → 解绑（=0，改回收件箱），不删钩子：
+//	                   钩子是 standing 的，外部脚本可能还在 trigger 它
+//	tasks.parent_conv / tasks.child_conv → 删（连带 task_steps 由调用方/清扫处理）
 func (s *SQLiteStore) Delete(id string, hard bool) error {
-	if hard {
-		if _, err := s.db.Exec(`DELETE FROM messages WHERE conv_id=?`, id); err != nil {
+	if !hard {
+		return s.Archive(id)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 顺序：先解绑/删引用，最后删会话本体。
+	// 每一步都容错"表不存在"：老库可能还没有 hooks/outbox/tasks。
+	exec := func(q string, args ...any) error {
+		if _, err := tx.Exec(q, args...); err != nil && !isNoTable(err) {
 			return err
-		}
-		res, err := s.db.Exec(`DELETE FROM conversations WHERE id=?`, id)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return os.ErrNotExist
 		}
 		return nil
 	}
-	return s.Archive(id)
+	if err := exec(`UPDATE hooks SET conv_id=0, updated_at=? WHERE conv_id=?`,
+		time.Now().Format(time.RFC3339), id); err != nil {
+		return err
+	}
+	if err := exec(`DELETE FROM outbox WHERE conv_id=?`, id); err != nil {
+		return err
+	}
+	if err := exec(`DELETE FROM tasks WHERE parent_conv=? OR child_conv=?`, id, id); err != nil {
+		return err
+	}
+	if err := exec(`DELETE FROM messages WHERE conv_id=?`, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`DELETE FROM conversations WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return os.ErrNotExist
+	}
+	return tx.Commit()
 }
 
 var _ Store = (*SQLiteStore)(nil)
@@ -360,4 +397,9 @@ func (s *SQLiteStore) FirstAt() (time.Time, error) {
 		}
 	}
 	return time.Time{}, nil
+}
+
+// isNoTable：老库缺表时忽略（hooks/outbox/tasks 都是后来才加的）
+func isNoTable(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no such table")
 }

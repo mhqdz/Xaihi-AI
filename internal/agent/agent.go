@@ -16,27 +16,14 @@ import (
 )
 
 type Agent struct {
-	cfg config.Config
-	llm *llm.Client
-	// Drain：取出本轮期间用户插话（web 层提供）；OnInterject：把插话回显给前端
-	MaxRounds   int // 0=不限制（内部硬上限 100 兜底）
-	Drain       func() []string
-	OnInterject func(string)
-	OnStats     func(llm.Stats) // 每轮结束后的上游速度/用量（可为 nil）
-	// OnToolStart：工具开始执行（前端显示"执行中"卡片，长工具不至于看起来像卡死）
-	OnToolStart func(name, args string)
-	// OnStage：阶段性状态（compacting / generating），前端用来显示"压缩中/生成中"
-	OnStage func(stage string)
-	// OnSeq：流式消息预分配到的 seq（前端可以据此把流式气泡挂到正确位置）
-	OnSeq func(seq int)
-	// 交接：父会话派发任务 / 子会话汇报失败
-	MsgOrigin string // 本轮用户消息的来源（user/system/timer/handoff）
-	SpawnTask func(kind string, card map[string]any) (int64, error)
-	FailTask  func(reason, evidence string) (string, error)
-	st        store.Store
-	profile   config.Profile
-	mem       *memory.Store
-	wiki      *wiki.Store
+	// 只放"配置 + 依赖"：不可变，可以安全地被多个请求并发使用。
+	// 每轮的状态（回调、预算、来源）在 Turn 里，见 turn.go。
+	cfg     config.Config
+	llm     *llm.Client
+	st      store.Store
+	profile config.Profile
+	mem     *memory.Store
+	wiki    *wiki.Store
 }
 
 func New(cfg config.Config, st store.Store, profile config.Profile) *Agent {
@@ -147,7 +134,7 @@ func (a *Agent) Conversation(id string) (*store.Conversation, error) {
 // onDelta 用来把增量交给调用方（CLI 打印 / HTTP SSE 推送）。
 func (a *Agent) Send(ctx context.Context, c *store.Conversation, text string,
 	onDelta func(content, reasoning string)) error {
-	c.Messages = append(c.Messages, store.Message{Role: "user", Content: text, CreatedAt: time.Now(), Origin: a.MsgOrigin})
+	c.Messages = append(c.Messages, store.Message{Role: "user", Content: text, CreatedAt: time.Now(), Origin: "user"})
 	if c.Title == "新会话" || c.Title == "" {
 		t := strings.TrimSpace(text)
 		if r := []rune(t); len(r) > 24 {
