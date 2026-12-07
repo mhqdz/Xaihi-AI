@@ -50,6 +50,10 @@ type Manager struct {
 	mu     sync.Mutex
 	active map[int64]context.CancelFunc
 	busy   map[int64]bool // 会话正在投递 outbox
+
+	// restoreMu：人工收尾串行化。状态检查 + FinishTask 之间不能被另一个
+	// Restore 插进来，否则两个请求会各跑一遍 restore 再互相覆盖终态。
+	restoreMu sync.Mutex
 }
 
 func New(st *store.SQLiteStore, dataDir string, h Hooks) (*Manager, error) {
@@ -337,13 +341,19 @@ func (m *Manager) Cancel(tid int64) error {
 	return nil
 }
 
-// Restore：手动执行收尾（interrupted 任务用）
+// Restore：手动执行收尾（只对 interrupted 任务）
 func (m *Manager) Restore(tid int64) error {
-	r, ok := m.Recipes[""] // placeholder
-	_ = r
+	m.restoreMu.Lock()
+	defer m.restoreMu.Unlock()
+
 	t, err := m.st.GetTask(tid)
 	if err != nil {
 		return err
+	}
+	// 只有被中断的任务才需要人工收尾：对 running/done/failed 再跑一遍
+	// restore 并覆盖终态，等于把一次成功的结果改成失败。
+	if t.Status != "interrupted" {
+		return fmt.Errorf("任务 %d 当前是 %s，只有 interrupted 能人工收尾", tid, t.Status)
 	}
 	rec, ok := m.Recipes[t.Kind]
 	if !ok {

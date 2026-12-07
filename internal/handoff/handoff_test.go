@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -102,5 +104,83 @@ func TestOutboxFIFO(t *testing.T) {
 	left, _ := st.PendingOutbox()
 	if len(left) != 0 {
 		t.Fatalf("还有 pending: %d", len(left))
+	}
+}
+
+// F-4：人工收尾只允许 interrupted；对 done 任务调用必须报错且状态不变。
+func TestRestoreOnlyInterrupted(t *testing.T) {
+	m, st := newMgr(t)
+	dir := t.TempDir()
+	recipe := `{"kind":"r","steps":[{"run":"true"}],"restore":[{"run":"echo restored"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "r.json"), []byte(recipe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.LoadDir(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	done, err := st.CreateTask("r", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishTask(done, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restore(done); err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("对 done 任务收尾应报错，得到 %v", err)
+	}
+	if task, _ := st.GetTask(done); task.Status != "done" {
+		t.Fatalf("被拒绝的收尾不该改状态，得到 %s", task.Status)
+	}
+
+	interrupted, err := st.CreateTask("r", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishTask(interrupted, "interrupted", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restore(interrupted); err != nil {
+		t.Fatalf("interrupted 任务应该允许收尾: %v", err)
+	}
+	if task, _ := st.GetTask(interrupted); task.Status != "failed" {
+		t.Fatalf("人工收尾后应为 failed，得到 %s", task.Status)
+	}
+}
+
+// 并发收尾：两个请求不能都通过状态检查、各跑一遍 restore。
+func TestRestoreSerialized(t *testing.T) {
+	m, st := newMgr(t)
+	dir := t.TempDir()
+	recipe := `{"kind":"slow","steps":[{"run":"true"}],"restore":[{"run":"sleep 0.2; echo ok"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "slow.json"), []byte(recipe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.LoadDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	tid, err := st.CreateTask("slow", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishTask(tid, "interrupted", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); errs[i] = m.Restore(tid) }(i)
+	}
+	wg.Wait()
+	ok := 0
+	for _, e := range errs {
+		if e == nil {
+			ok++
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("并发收尾应只有一个成功，得到 %v", errs)
 	}
 }
