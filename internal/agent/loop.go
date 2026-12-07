@@ -479,35 +479,21 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 
 // echoField：上游要求的思考字段名（reasoning_content / reasoning / ""）。
 // 空 = 这个上游不吐思考，别回传 —— 严格的兼容实现遇到不认识的字段会 400。
+// toWire：store.Message → 发给上游的 wire 消息。
+//
+// 这里**保留全部图片**，"只留最后一张"由 stripAllButLastImage 对整份 surface
+// 统一处理。以前在 toWire 里按传入切片剥图，而缓存只把新消息过一遍 toWire，
+// 缓存里的旧图就再也不会被剥 —— 连续带图时 base64 一轮一轮累积。
 func toWire(msgs []store.Message, reg map[string]*tools.Spec, echoField string) ([]llm.Message, bool) {
-	// 只有**最后一条带图的消息**保留图片实体，更早的剥成文字占位。
-	//
-	// 图片一旦进了请求，之后每一轮都会被重发（历史是完整发出去的）。
-	// 实测 conv 1469：看了四五次 2.5MB 的截图，上下文累积到 7.28MB，
-	// compact 砍到只剩 6 条还有 7MB —— 因为它砍不动"几条消息里塞着几 MB 的图"。
-	// 剥掉之后，"看一眼"就真的只是看一眼：下一轮起它是文字，需要再看就再调 view_image。
-	lastImg := -1
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if len(msgs[i].Images) > 0 {
-			lastImg = i
-			break
-		}
-	}
 	out := make([]llm.Message, 0, len(msgs))
-	for i, m := range msgs {
+	for _, m := range msgs {
 		var content any = m.Content
 		if len(m.Images) > 0 {
-			if i == lastImg {
-				parts := []map[string]any{{"type": "text", "text": m.Content}}
-				for _, img := range m.Images {
-					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": inlineImage(img)}})
-				}
-				content = parts
-			} else {
-				// 早前的图：留一行说明，模型想要再看可以重新调 view_image
-				hint := "\n（这里原本有 " + fmt.Sprint(len(m.Images)) + " 张图，为节省上下文已省略；需要再看请调 view_image）"
-				content = m.Content + hint
+			parts := []map[string]any{{"type": "text", "text": m.Content}}
+			for _, img := range m.Images {
+				parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": inlineImage(img)}})
 			}
+			content = parts
 		}
 		w := llm.Message{Role: m.Role, Content: content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID}
 		// 思考回传：DeepSeek 系要求 assistant 历史带上它，否则多轮里模型每轮都在"重新想"
@@ -521,6 +507,66 @@ func toWire(msgs []store.Message, reg map[string]*tools.Spec, echoField string) 
 		out = append(out, w)
 	}
 	return out, true
+}
+
+// countImages：一条 wire 消息里带了几张图。
+func countImages(v any) int {
+	parts, ok := v.([]map[string]any)
+	if !ok {
+		return 0
+	}
+	n := 0
+	for _, p := range parts {
+		if _, has := p["image_url"]; has {
+			n++
+		}
+	}
+	return n
+}
+
+// contentText：取多模态 content 里的文字部分（剥图后要留一行说明）。
+func contentText(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []map[string]any:
+		for _, p := range t {
+			if s, ok := p["text"].(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// stripAllButLastImage：对**整份** surface 应用"只保留最后一张图"。
+//
+// 图片一旦进了请求，之后每一轮都会被重发（历史是完整发出去的）。实测 conv 1469：
+// 看了四五次 2.5MB 的截图，上下文累积到 7.28MB。剥掉之后，"看一眼"就真的只是
+// 看一眼：下一轮起它是文字，需要再看就再调 view_image。
+func stripAllButLastImage(msgs []llm.Message) []llm.Message {
+	lastImg := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if countImages(msgs[i].Content) > 0 {
+			lastImg = i
+			break
+		}
+	}
+	if lastImg < 0 {
+		return msgs
+	}
+	out := make([]llm.Message, len(msgs))
+	copy(out, msgs)
+	for i := range out {
+		n := countImages(out[i].Content)
+		if n == 0 || i == lastImg {
+			continue
+		}
+		// 早前的图：留一行说明，模型想要再看可以重新调 view_image
+		out[i].Content = contentText(out[i].Content) +
+			"\n（这里原本有 " + fmt.Sprint(n) + " 张图，为节省上下文已省略；需要再看请调 view_image）"
+	}
+	return out
 }
 
 func stringify(v any) string {
@@ -554,7 +600,13 @@ func stringify(v any) string {
 type surfaceCache struct {
 	lastSeq int
 	budget  int
-	msgs    []llm.Message // 不含 system
+	// 缓存键：换 profile / 换思考字段 / 摘要更新都要重建。
+	// 以前只比 lastSeq 和 budget —— 同一会话中途换 profile（允许）时，
+	// 会把旧 reasoning 字段发给新上游；摘要更新后视图也停在旧上下文。
+	reasoningField string
+	profile        string
+	summaryUpto    int
+	msgs           []llm.Message // 不含 system；已按"只留最后一张图"处理
 }
 
 var (
@@ -562,18 +614,10 @@ var (
 	surfaceCacheMap = map[string]*surfaceCache{}
 )
 
-// isCompactNote：判断一条消息是不是压缩时插入的说明。
-func isCompactNote(m llm.Message) bool {
-	if m.Role != "user" {
-		return false
-	}
-	s, ok := m.Content.(string)
-	return ok && strings.HasPrefix(s, "（上下文压缩：")
-}
-
 // buildSurface：返回本轮要发给模型的消息（不含 system），尽量复用缓存。
 func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, keep int) ([]llm.Message, bool) {
 	budget := a.compactAt()
+	echo := a.llm.ReasoningField()
 
 	surfaceMu.Lock()
 	cache := surfaceCacheMap[c.ID]
@@ -581,7 +625,8 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 
 	var prev []llm.Message
 	start := 0
-	if cache != nil && cache.budget == budget && len(cache.msgs) > 0 {
+	if cache != nil && cache.budget == budget && cache.reasoningField == echo &&
+		cache.profile == a.profile.Name && cache.summaryUpto == c.SummaryUpto && len(cache.msgs) > 0 {
 		for i, m := range c.Messages {
 			if m.Seq > cache.lastSeq {
 				start = i
@@ -597,15 +642,18 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 		}
 	}
 
-	fresh, _ := toWire(c.Messages[start:], reg, a.llm.ReasoningField())
+	fresh, _ := toWire(c.Messages[start:], reg, echo)
 	all := make([]llm.Message, 0, len(prev)+len(fresh))
 	all = append(all, prev...)
 	all = append(all, fresh...)
 
-	// 已经压过一次的 surface 首条是 note，不能再叠一条
-	if len(all) > 0 && isCompactNote(all[0]) {
-		all = all[1:]
-	}
+	// 对整份 surface 统一剥图（prev + fresh）。只对 fresh 做的话，缓存里的
+	// 旧图不会再被剥，连续带图时 base64 会一轮一轮累积。
+	all = stripAllButLastImage(all)
+
+	// 不再预先删掉首条压缩说明：compact() 要压缩时会用它替换出新的一条，
+	// 不压缩时（总量已回到预算内）原样保留。之前无条件删，再遇到 total<=budget
+	// 就直接返回，说明就凭空消失了 —— 模型看到"内容少了一截"却没有 recall 指引。
 	preLen := len(all)
 	all = compact(all, keep, budget)
 	compacted := len(all) < preLen
@@ -615,7 +663,8 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 		lastSeq = c.Messages[len(c.Messages)-1].Seq
 	}
 	surfaceMu.Lock()
-	surfaceCacheMap[c.ID] = &surfaceCache{lastSeq: lastSeq, budget: budget, msgs: all}
+	surfaceCacheMap[c.ID] = &surfaceCache{lastSeq: lastSeq, budget: budget, reasoningField: echo,
+		profile: a.profile.Name, summaryUpto: c.SummaryUpto, msgs: all}
 	surfaceMu.Unlock()
 	return all, compacted
 }
@@ -942,6 +991,7 @@ func (a *Agent) ContextSize(c *store.Conversation) (int, int) {
 		keep = a.cfg.KeepMessages
 	}
 	msgs, _ := toWire(c.Messages, reg, a.llm.ReasoningField())
+	msgs = stripAllButLastImage(msgs) // 与实际发送视图一致：只留最后一张图
 	msgs = compact(msgs, keep, a.compactAt())
 	memText := ""
 	if a.mem != nil {
