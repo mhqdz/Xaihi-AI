@@ -257,6 +257,12 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
+	// cancel/restore 有副作用（取消任务、执行 shell 收尾），只能 POST。
+	// 以前外层放行 GET，一个 <img src="/api/tasks/1/cancel"> 就能取消任务。
+	if len(parts) > 1 && (parts[1] == "cancel" || parts[1] == "restore") && r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "POST only"})
+		return
+	}
 	id, _ := strconv.ParseInt(parts[0], 10, 64)
 	t, err := s.hst.GetTask(id)
 	if err != nil {

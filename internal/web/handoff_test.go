@@ -207,3 +207,33 @@ func TestHandoffFailMarksTaskFailed(t *testing.T) {
 		t.Fatalf("回报不该是成功文案: %s", obs[0].Text)
 	}
 }
+
+// F-5：cancel/restore 有副作用，GET 必须 405；列表/详情仍然 GET。
+func TestTaskCancelRestorePostOnly(t *testing.T) {
+	s, st := newHandoffServer(t)
+	tid, err := st.CreateTask("k", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	for _, act := range []string{"cancel", "restore"} {
+		path := "/api/tasks/" + toStr(tid) + "/" + act
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 405 {
+			t.Fatalf("GET %s 应 405，得到 %d: %s", path, w.Code, w.Body.String())
+		}
+		// POST 仍然放行（任务没在运行 → 业务层 400，而不是 405）
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, jsonReq("POST", path, ""))
+		if w.Code == 405 {
+			t.Fatalf("POST %s 不该被方法拦下: %s", path, w.Body.String())
+		}
+	}
+	// 列表/详情保持 GET
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/tasks/"+toStr(tid), nil))
+	if w.Code != 200 {
+		t.Fatalf("GET 详情应 200，得到 %d", w.Code)
+	}
+}
