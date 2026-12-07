@@ -76,6 +76,15 @@ func (s *Server) runTurn(ctx context.Context, conv int64, text, origin string) e
 	if err != nil {
 		return err
 	}
+	// 与前台聊天共用同一把会话互斥。拿不到锁就返回错误：
+	// outbox 保持 pending，下一轮 ConsumeOutbox 会重试。
+	turnCtx, cancel, ok := s.beginTurn(ctx, c.ID)
+	if !ok {
+		return fmt.Errorf("会话 %s 正在生成中，稍后重试", c.ID)
+	}
+	defer s.endTurn(c.ID)
+	defer cancel()
+
 	prof := s.profileOf(c)
 	ag := s.agentFor(prof)
 	turn := agent.NewTurn(c)
@@ -84,7 +93,7 @@ func (s *Server) runTurn(ctx context.Context, conv int64, text, origin string) e
 	if set := config.LoadSettings(); set.ToolRoundsEnabled {
 		turn.MaxRounds = set.ToolRounds
 	}
-	err = ag.SendWithTools(ctx, turn, text, nil, func(string, string) {}, func(string, string, any, int64) {})
+	err = ag.SendWithTools(turnCtx, turn, text, nil, func(string, string) {}, func(string, string, any, int64) {})
 	_ = s.st.Save(c)
 	return err
 }

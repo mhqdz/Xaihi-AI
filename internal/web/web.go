@@ -781,6 +781,36 @@ func (s *Server) handleConv(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, c)
 }
 
+// beginTurn：取会话互斥（同一会话同时只允许跑一轮），返回本轮的 ctx/cancel
+// 以及是否拿到锁。拿不到锁时 cancel 已经释放，调用方直接放弃即可。
+//
+// 前台聊天和 outbox 投递（runTurn）必须走同一把锁：以前只有聊天加锁，
+// outbox 直接 SendWithTools，两条路径会同时读写同一个会话 ——
+// 消息顺序、摘要、元数据都会交错。
+func (s *Server) beginTurn(parent context.Context, convID string) (context.Context, context.CancelFunc, bool) {
+	ctx, cancel := context.WithCancel(parent)
+	s.convMu.Lock()
+	if s.convCancel == nil {
+		s.convCancel = map[string]context.CancelFunc{}
+	}
+	// 顺带保住 convCancel[convID] 不被后一个请求覆盖（否则 /stop 只能停后一个）。
+	if _, busy := s.convCancel[convID]; busy {
+		s.convMu.Unlock()
+		cancel()
+		return nil, nil, false
+	}
+	s.convCancel[convID] = cancel
+	s.convMu.Unlock()
+	return ctx, cancel, true
+}
+
+// endTurn：释放 beginTurn 取的会话互斥。
+func (s *Server) endTurn(convID string) {
+	s.convMu.Lock()
+	delete(s.convCancel, convID)
+	s.convMu.Unlock()
+}
+
 // POST /api/chat {"conv_id":"","text":"..."}  → SSE: event: delta / event: done
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -904,29 +934,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	convID := c.ID
 
 	// 后台任务：**不绑 r.Context()** —— 浏览器刷新/断开不会中断这一轮
-	ctx, cancel := context.WithCancel(context.Background())
-	s.convMu.Lock()
-	if s.convCancel == nil {
-		s.convCancel = map[string]context.CancelFunc{}
-	}
-	// 同一会话同时只允许跑一轮。不拦的话两个请求会同时往后追加 user 消息，
-	// 谁先 Save 谁赢 —— 实测消息顺序会颠倒（先发的落在后面），而且两边都会
-	// 预分配 seq 占位，最后留下一条 status=running 的僵尸消息（没人再更新它）。
-	// 顺带也保住了 convCancel[convID] 不被后一个请求覆盖（否则 /stop 只能停后一个）。
-	if _, busy := s.convCancel[convID]; busy {
-		s.convMu.Unlock()
-		cancel()
+	ctx, cancel, ok := s.beginTurn(context.Background(), convID)
+	if !ok {
 		logx.Warn("chat.busy conv=%s 上一个回合还没结束，拒绝并发", convID)
 		send("error", map[string]string{"error": "这个会话正在生成中，等它结束或先点停止"})
 		return
 	}
-	s.convCancel[convID] = cancel
-	s.convMu.Unlock()
-	defer func() {
-		s.convMu.Lock()
-		delete(s.convCancel, convID)
-		s.convMu.Unlock()
-	}()
+	defer s.endTurn(convID)
+	defer cancel()
 	start := time.Now()
 	logx.Info("chat.start conv=%s profile=%s chars=%d images=%d", convID, ag.Profile().Name, len([]rune(in.Text)), len(in.Images))
 

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -374,4 +377,85 @@ func TestPluginSaveRejectsTraversal(t *testing.T) {
 	if _, err := os.Stat(outside); err != nil {
 		t.Fatalf("tools.d 外的文件被删了: %v", err)
 	}
+}
+
+// F-6：outbox 投递（runTurn）与前台聊天必须共用会话互斥。
+// 前台占着会话时 runTurn 直接报错（outbox 保持 pending），结束后才能跑。
+func TestRunTurnSharesConvMutex(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	cfg := config.Default()
+	cfg.BaseURL = up.URL
+	cfg.Model = "fake"
+	cfg.DataDir = t.TempDir()
+	st, err := store.NewJSON(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := config.Profile{Name: "test", BaseURL: up.URL, Model: "fake"}
+	s := New(cfg, agent.New(cfg, st, prof), st)
+
+	c := &store.Conversation{ID: st.NextID(), Title: "p"}
+	if err := st.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	convID, _ := strconv.ParseInt(c.ID, 10, 64)
+
+	chatDone := make(chan struct{})
+	go func() {
+		defer close(chatDone)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, jsonReq("POST", "/api/chat", `{"conv_id":"`+c.ID+`","text":"第一轮"}`))
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("聊天请求没到上游")
+	}
+	// 聊天正占着会话：runTurn 必须被拒，而且不能往会话里追加消息
+	before := len(msgsOf(t, st, c.ID))
+	if err := s.runTurn(context.Background(), convID, "outbox", "handoff"); err == nil {
+		t.Fatal("同一会话并发 runTurn 应被拒")
+	}
+	if after := len(msgsOf(t, st, c.ID)); after != before {
+		t.Fatalf("被拒的 runTurn 不该写会话: %d → %d", before, after)
+	}
+
+	close(release)
+	select {
+	case <-chatDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("聊天没有结束")
+	}
+	// 锁已释放：runTurn 应该能跑
+	if err := s.runTurn(context.Background(), convID, "outbox", "handoff"); err != nil {
+		t.Fatalf("锁释放后 runTurn 应该成功: %v", err)
+	}
+}
+
+func msgsOf(t *testing.T, st *store.JSONStore, id string) []store.Message {
+	t.Helper()
+	c, err := st.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.Messages
 }
