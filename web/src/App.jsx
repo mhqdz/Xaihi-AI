@@ -1476,8 +1476,8 @@ export default function App() {
                   ? <button className="send interject" onClick={interject} aria-label="插话"
                       title="插话：不中断当前生成，模型要到下一个工具轮次或下一轮才看到" />
                   : <button className="send stop" onClick={stop} aria-label="中断" title="中断" />
-              ) : <button className="send" onClick={send} disabled={!text.trim()}
-                    aria-label="发送" title={text.trim() ? '发送' : '先输入内容'} />}
+              ) : <button className="send" onClick={send} disabled={!text.trim() && !pasteImgs.length}
+                    aria-label="发送" title={(text.trim() || pasteImgs.length) ? '发送' : '先输入内容或粘贴图片'} />}
             </div>
           </div>
           {settingsUI.showSet ? (
