@@ -254,3 +254,52 @@ func TestMigrateFiles(t *testing.T) {
 		t.Fatalf("hooks.imported/ 里应该有留档: %v", err)
 	}
 }
+
+// uses：次数上限是新模型的生命周期旋钮（替代 once/class）。
+// 1 = 一次性；N = 最多 N 次；0 = 不限。用完归档，不留悬空定义。
+func TestMaxUses(t *testing.T) {
+	m, calls := newManager(t)
+	m.SetCooldownOverride(-1)
+
+	if err := m.Add(Def{Name: "u2", Prompt: "p", MaxUses: 2}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := m.Trigger(context.Background(), "u2", nil); err != nil {
+			t.Fatalf("第 %d 次应该成功: %v", i+1, err)
+		}
+		// 触发是异步的，等它跑完再判断归档
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := m.Trigger(context.Background(), "u2", nil); err == nil {
+		t.Fatal("用完 2 次后应该拒绝")
+	}
+	if m.Has("u2") {
+		t.Error("用完的钩子应该从定义里消失")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("实际只该跑 2 次，跑了 %d", got)
+	}
+}
+
+// uses=1 等价于旧的 once：触发一次后归档
+func TestMaxUsesOneArchivesAfterFire(t *testing.T) {
+	m, calls := newManager(t)
+	m.SetCooldownOverride(-1)
+	if err := m.Add(Def{Name: "u1", Prompt: "p", MaxUses: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Trigger(context.Background(), "u1", nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if m.Has("u1") {
+		t.Error("uses=1 触发后应归档")
+	}
+	if _, err := m.Trigger(context.Background(), "u1", nil); err == nil {
+		t.Error("归档后不该还能触发")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("只该跑 1 次，跑了 %d", got)
+	}
+}

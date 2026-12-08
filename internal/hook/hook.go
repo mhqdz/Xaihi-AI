@@ -59,9 +59,15 @@ type Def struct {
 	// 0 = 收件箱（没有绑定的会话，比如 CLI 建的）。
 	ConvID int64 `json:"conv_id,omitempty"`
 	// 生命周期
-	Class         string `json:"class,omitempty"` // standing | transient（空 = transient）
-	Once          bool   `json:"once,omitempty"`  // 触发一次后归档（transient 专用）
-	TTLH          int    `json:"ttl_h,omitempty"` // 多少小时内没触发就归档；0 = transient 按 48h
+	//
+	// 新模型只有两个正交旋钮（2026-12-09 起）：
+	//   MaxUses  最多触发几次（0 = 不限，1 = 一次性）
+	//   TTLH     多少小时内没触发就归档（0 = 不限期）
+	// class / once 是旧模型，保留只为读老数据，新代码不要写它们。
+	MaxUses       int    `json:"max_uses,omitempty"`
+	Class         string `json:"class,omitempty"` // 旧：standing | transient
+	Once          bool   `json:"once,omitempty"`  // 旧：等价于 MaxUses=1
+	TTLH          int    `json:"ttl_h,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
@@ -314,12 +320,27 @@ func (m *Manager) Trigger(ctx context.Context, name string, data map[string]any)
 	}
 	m.mu.Unlock()
 
+	// 次数上限（max_uses）：这是钩子的"寿命"，和每天配额是两件事。
+	// 1 = 一次性；N = 最多 N 次；0 = 不限。用完就归档，不留悬空定义。
+	if d.MaxUses > 0 && d.FiredCount >= d.MaxUses {
+		_ = m.db.setStatus(name, StatusArchived)
+		m.mu.Lock()
+		delete(m.defs, name)
+		m.mu.Unlock()
+		return "", fmt.Errorf("钩子 %s 已经用完 %d 次，归档了", name, d.MaxUses)
+	}
 	used, allowed, err := m.db.bumpFired(name, d.QuotaPerDay)
 	if err != nil {
 		return "", fmt.Errorf("记配额失败：%w", err)
 	}
 	if !allowed {
-		return "", fmt.Errorf("今天 %s 已经触发满 %d 次了", name, d.quota())
+		return "", fmt.Errorf("%s 今天已经触发满 %d 次了（防失控，明天恢复）", name, d.quota())
+	}
+	// 累计次数要从库里重新读：m.defs 里的 Def 是注册时的快照，FiredCount 不会自己涨。
+	// 不重读的话 "用完即归档" 永远判不到（第一版就踩了这个）。
+	fired := d.FiredCount
+	if cur, ok, e := m.db.get(name); e == nil && ok {
+		fired = cur.FiredCount
 	}
 	m.mu.Lock()
 	m.lastAt[name] = time.Now()
@@ -333,7 +354,7 @@ func (m *Manager) Trigger(ctx context.Context, name string, data map[string]any)
 			m.reportErr(name, err)
 			return
 		}
-		if d.Once {
+		if d.Once || (d.MaxUses > 0 && fired >= d.MaxUses) {
 			if err := m.db.setStatus(name, StatusArchived); err == nil {
 				m.mu.Lock()
 				delete(m.defs, name)

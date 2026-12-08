@@ -38,6 +38,12 @@ func Validate(d Def) error {
 	if d.CooldownS < 0 || d.CooldownS > 3600 {
 		return fmt.Errorf("cooldown_s 要在 0..3600：%d", d.CooldownS)
 	}
+	if d.MaxUses < 0 || d.MaxUses > 1000 {
+		return fmt.Errorf("uses 要在 0..1000（0=不限）：%d", d.MaxUses)
+	}
+	if d.TTLH < 0 || d.TTLH > 24*365 {
+		return fmt.Errorf("ttl_h 要在 0..8760（0=不限期）：%d", d.TTLH)
+	}
 	switch d.Class {
 	case "", ClassStanding, ClassTransient:
 	default:

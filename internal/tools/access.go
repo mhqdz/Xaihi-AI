@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"strings"
 	"xaihi/internal/config"
 	"xaihi/internal/toolmeta"
 )
@@ -15,6 +16,11 @@ func ForProfile(reg map[string]*Spec, p config.Profile) map[string]*Spec {
 	selected := make(map[string]bool, len(p.Tools))
 	for _, name := range p.Tools {
 		selected[name] = true
+		// 兼容旧配置：hook_add / hook_list / hook_rm 2026-12-09 合并成了 hook。
+		// 老 profile 里写着旧名字时，只要勾了其中任意一个就放行 hook。
+		if strings.HasPrefix(name, "hook_") {
+			selected["hook"] = true
+		}
 	}
 	var persona config.PersonaProfile
 	var personaErr error

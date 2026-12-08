@@ -395,29 +395,34 @@ curl -s --unix-socket ~/.data/xaihi/xaihi.sock \
 **定义落在 `xaihi.db` 的 `hooks` 表，不是文件**（文件通道已废弃：曾经被
 `bash cat > hooks/x.json` 绕过，抄旧模板把已删除的会话 id 带了进去）。
 
-在对话里（agent 自己调，或你让它调）：
+在对话里（agent 自己调，或你让它调）—— 只剩一个工具、四个参数：
 
 ```
-hook_add(name="game-exit", prompt="我从游戏退出来了。看看有没有该提醒我的。",
-         mode="speak", quota=10, cooldown=3)
+hook(action="add", name="game-exit",
+     prompt="我从游戏退出来了。看看有没有该提醒我的。",
+     uses=0,      # 最多触发几次：0=不限（默认），1=一次性
+     ttl_h=0)     # 多少小时内没触发就归档：0=不限期（默认）
+
+hook(action="list")
+hook(action="rm", name="game-exit")
 ```
 
-查看与删除仍走 CLI：
+**为什么只有 4 个参数**（2026-12-09 收窄，原来是 8 个）：
 
-```bash
-xaihi hook list
-xaihi hook rm game-exit
-```
+| 去掉的 | 原因 |
+|---|---|
+| `mode` | 它只往 prompt 后面加一句"这是静默触发，不要主动输出" —— prompt 自己写就行 |
+| `quota` | 防失控的硬闸（每天 10 次），模型不需要关心 |
+| `cooldown` | 固定 3 秒；触发太快直接返回"太快了，冷却 3s" |
+| `class` | standing/transient 其实是 `uses` + `ttl_h` 的派生：不限次=常驻，有期限=临时 |
+| `once` | 升级成 `uses`：`uses=1` 就是一次性，`uses=3` 就是最多三次 |
 
-校验：名字 `a-z0-9_-`、配额 1..200、冷却 0..3600。`--quota` 不传时表里存 0，
-**0 表示"用默认 10"**（`Def.quota()`），不是"零配额"。
+**防失控**：两层，都不暴露给模型。
+- 每天 10 次（`fired_day` / `fired_day_count`，重启不清零）
+- 冷却 3 秒（脚本抖动时直接报错）
 
-- `mode: speak` 说话；`silent` 只做事不主动开口（提示里会加一句"这是静默触发"）。
-- 触发时写回 `conv_id` 绑定的会话；没绑定、或那个会话已被删 → 收件箱（观察会话）。
-- 上下文里一定带 `[触发器 <名字>] 数据：{…}`，否则模型不知道为什么被叫醒。
-
-**防失控只靠配额**（不做深度限制）：每个钩子每天默认 10 次，用完当天不再响应；
-计数在库里（`fired_day` / `fired_day_count`），重启不清零。
+**寿命**：`uses`（累计次数，用完归档）与 `ttl_h`（到期未触发归档并提醒）两者独立，
+0 都表示不限。
 
 **内置事件源**：观察器（`internal/watch`）检测到窗口消失时，会调**同一个**触发入口
 （钩子名 `app-close`，数据是 `{app,title,pid}`）。没定义 `app-close` 就安静跳过，

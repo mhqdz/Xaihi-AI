@@ -239,16 +239,18 @@ func main() {
 				return
 			}
 			for _, d := range defs {
-				life := d.ClassOr()
-				if d.Once {
-					life += "·once"
+				life := "不限次"
+				if d.MaxUses > 0 {
+					life = fmt.Sprintf("最多 %d 次", d.MaxUses)
+				}
+				if d.TTLH > 0 {
+					life += fmt.Sprintf("·%dh 到期", d.TTLH)
 				}
 				if d.ExpiresAt != "" {
-					life += "·到期 " + d.ExpiresAt
+					life += "·" + d.ExpiresAt
 				}
-				fmt.Printf("%-16s %-7s 配额 %d/天  冷却 %ds  会话 %s  [%s]（已触发 %d）\n  %s\n",
-					d.Name, d.Mode, d.QuotaOrDefault(), d.CooldownOrDefault(),
-					hookConv(d.ConvID), life, d.FiredCount, oneLine(d.Prompt))
+				fmt.Printf("%-16s 会话 %s  [%s]（已触发 %d）\n  %s\n",
+					d.Name, hookConv(d.ConvID), life, d.FiredCount, oneLine(d.Prompt))
 			}
 		case "rm", "remove":
 			if len(args) < 2 {

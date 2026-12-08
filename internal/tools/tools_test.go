@@ -236,17 +236,21 @@ func TestWikiToolsEndToEnd(t *testing.T) {
 	}
 }
 
-// 钩子工具：真的入库、绑当前会话、能被 list 读回、能删
-// （2026-12 起定义不再落散文件 —— 文件通道被手写绕过出过事故）
+// 钩子工具：一个 hook 工具 + action 分发；真的入库、绑当前会话、能 list 读回、能删
+// （2026-12 起定义不再落散文件 —— 文件通道被手写绕过出过事故；
+//
+//	2026-12-09 起三个工具合并成 hook，参数收窄到 name/prompt/uses/ttl_h）
 func TestHookTools(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XAIHI_DATA_DIR", dir)
 	env := &Env{ConvID: 77}
-	out, err := runHookAdd(context.Background(), map[string]any{
-		"name": "steam-guard", "prompt": "盯着 steam，玩超过 90 分钟提醒我", "quota": 5.0,
+
+	out, err := runHook(context.Background(), map[string]any{
+		"action": "add", "name": "steam-guard",
+		"prompt": "盯着 steam，玩超过 90 分钟提醒我", "uses": 5.0,
 	}, env)
 	if err != nil {
-		t.Fatalf("hook_add: %v", err)
+		t.Fatalf("hook add: %v", err)
 	}
 	ret, _ := out.(string)
 	if !strings.Contains(ret, "steam-guard") || !strings.Contains(ret, "#77") {
@@ -256,31 +260,42 @@ func TestHookTools(t *testing.T) {
 	if !strings.Contains(ret, "xaihi trigger") || !strings.Contains(ret, "systemd-run") {
 		t.Fatalf("返回缺链式模板: %v", out)
 	}
+
 	m, err := hook.Open(config.DataPath("xaihi.db"), config.DataPath("hooks"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defs := m.List()
-	if len(defs) != 1 || defs[0].ConvID != 77 || defs[0].QuotaPerDay != 5 {
+	if len(defs) != 1 || defs[0].ConvID != 77 || defs[0].MaxUses != 5 {
 		t.Fatalf("入库不对: %+v", defs)
 	}
 	// 确认不在文件里了（文件通道关闭）
 	if _, err := os.Stat(filepath.Join(dir, "hooks", "steam-guard.json")); !os.IsNotExist(err) {
 		t.Fatal("钩子不应该再落散文件")
 	}
-	out, _ = runHookList(context.Background(), nil, env)
+
+	out, _ = runHook(context.Background(), map[string]any{"action": "list"}, env)
 	if !strings.Contains(out.(string), "steam-guard") || !strings.Contains(out.(string), "#77") {
 		t.Fatalf("list 不对: %v", out)
 	}
-	if out, _ := runHookRemove(context.Background(), map[string]any{"name": "steam-guard"}, env); !strings.Contains(out.(string), "已删除") {
+	if out, _ := runHook(context.Background(), map[string]any{"action": "rm", "name": "steam-guard"}, env); !strings.Contains(out.(string), "已删除") {
 		t.Fatalf("rm 不对: %v", out)
 	}
 	if defs := m.List(); len(defs) != 0 {
 		t.Fatalf("删完还有: %+v", defs)
 	}
+
 	// 非法名字要被拒（路径穿越）
-	if out, _ := runHookAdd(context.Background(), map[string]any{"name": "../x", "prompt": "p"}, env); !strings.Contains(out.(string), "✗") {
+	if out, _ := runHook(context.Background(), map[string]any{"action": "add", "name": "../x", "prompt": "p"}, env); !strings.Contains(out.(string), "✗") {
 		t.Fatalf("非法名字应该被拒: %v", out)
+	}
+	// 没有会话上下文 → 拒绝（注册入口只有这一个）
+	if out, _ := runHook(context.Background(), map[string]any{"action": "add", "name": "x", "prompt": "p"}, &Env{}); !strings.Contains(out.(string), "没有会话 id") {
+		t.Fatalf("无会话应被拒: %v", out)
+	}
+	// 未知 action
+	if out, _ := runHook(context.Background(), map[string]any{"action": "nope"}, env); !strings.Contains(out.(string), "add / list / rm") {
+		t.Fatalf("未知 action 应报错: %v", out)
 	}
 }
 

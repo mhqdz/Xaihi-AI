@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS hooks(
   cooldown        INTEGER NOT NULL DEFAULT 0,
   class           TEXT NOT NULL DEFAULT 'transient',
   once            INTEGER NOT NULL DEFAULT 0,
+  max_uses        INTEGER NOT NULL DEFAULT 0,
+  ttl_h           INTEGER NOT NULL DEFAULT 0,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   expires_at      TEXT NOT NULL DEFAULT '',
@@ -75,17 +77,34 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("建 hooks 表: %w", err)
 	}
+	// 老库补列：CREATE TABLE IF NOT EXISTS 不会给已有表加列。
+	// duplicate column 是预期内的（新库建表时已经带了），忽略。
+	if _, err := db.Exec(`ALTER TABLE hooks ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 0`); err != nil && !noSuchTable(err) {
+		if !strings.Contains(err.Error(), "duplicate column") {
+			db.Close()
+			return nil, fmt.Errorf("补 max_uses 列: %w", err)
+		}
+	}
+	if _, err := db.Exec(`ALTER TABLE hooks ADD COLUMN ttl_h INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!noSuchTable(err) && !strings.Contains(err.Error(), "duplicate column") {
+		db.Close()
+		return nil, fmt.Errorf("补 ttl_h 列: %w", err)
+	}
+	// once=1 的老数据迁成 max_uses=1（新模型只认 max_uses）
+	if _, err := db.Exec(`UPDATE hooks SET max_uses=1 WHERE once=1 AND max_uses=0`); err != nil && !noSuchTable(err) {
+		logCheck("迁移 once→max_uses", err)
+	}
 	return db, nil
 }
 
 func now() string { return time.Now().Format(time.RFC3339) }
 
-const hookCols = `name,mode,prompt,conv_id,quota,cooldown,class,once,created_at,updated_at,expires_at,fired_at,fired_day,fired_day_count,fired_count,status,created_by`
+const hookCols = `name,mode,prompt,conv_id,quota,cooldown,class,once,max_uses,ttl_h,created_at,updated_at,expires_at,fired_at,fired_day,fired_day_count,fired_count,status,created_by`
 
 func scanDef(row interface{ Scan(...any) error }) (Def, error) {
 	var d Def
 	err := row.Scan(&d.Name, &d.Mode, &d.Prompt, &d.ConvID, &d.QuotaPerDay, &d.CooldownS,
-		&d.Class, &d.Once, &d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt,
+		&d.Class, &d.Once, &d.MaxUses, &d.TTLH, &d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt,
 		&d.FiredAt, &d.FiredDay, &d.FiredDayCount, &d.FiredCount, &d.Status, &d.CreatedBy)
 	return d, err
 }
@@ -96,9 +115,9 @@ func (b *backend) upsert(d Def) error {
 		d.CreatedAt = now()
 	}
 	d.UpdatedAt = now()
-	_, err := b.db.Exec(`INSERT INTO hooks(`+hookCols+`) VALUES(`+placeholders(17)+`)`,
+	_, err := b.db.Exec(`INSERT INTO hooks(`+hookCols+`) VALUES(`+placeholders(19)+`)`,
 		d.Name, d.Mode, d.Prompt, d.ConvID, d.QuotaPerDay, d.CooldownS,
-		d.ClassOr(), boolInt(d.Once), d.CreatedAt, d.UpdatedAt, d.expiresAt(),
+		d.ClassOr(), boolInt(d.Once || d.MaxUses == 1), d.MaxUses, d.TTLH, d.CreatedAt, d.UpdatedAt, d.expiresAt(),
 		d.FiredAt, d.FiredDay, d.FiredDayCount, d.FiredCount, d.status(), d.CreatedBy)
 	return err
 }
@@ -147,6 +166,7 @@ func (b *backend) remove(name string) error {
 // （之前"先加后查"会让被拒绝的那次也吃掉额度。）
 // 返回 (今天已用, 是否放行)。
 func (b *backend) bumpFired(name string, quota int) (int, bool, error) {
+	// 返回的是"今天的第几次"；累计次数在 d.FiredCount，调用方需要时另取
 	d, ok, err := b.get(name)
 	if err != nil || !ok {
 		return 0, false, err

@@ -147,29 +147,25 @@ func Registry() map[string]*Spec {
 			Params: map[string]any{
 				"name": map[string]any{"type": "string", "description": "记忆名字（memory_list 里的 name）"},
 			}, Required: []string{"name"}, Run: runMemoryForget},
-		{Name: "hook_add", Category: toolmeta.GroupChat, Description: "注册一个「回调」：把一段话挂到名字上，" +
-			"等外部脚本调 `xaihi trigger <名字>` 时，她回到绑定的会话接着做。" +
-			"典型接法是放在脚本后面 —— `systemd-run --user bash -c '<脚本> && xaihi trigger <名字>'`，" +
-			"脚本跑完自动回来，不用人盯。" +
-			"它只管「什么时候回来、回来后看到什么」，不写记忆、不记日记、和持久化无关。" +
-			"参数：name（a-z0-9_-）、prompt（回来时看到的话）、mode（speak 说话 / silent 只做事）、" +
-			"quota（每天最多几次，默认 10）、cooldown（秒，默认 3）、once（触发一次后自动归档）、" +
-			"ttl（几小时没触发就归档；once 时默认 48）、class（standing 常驻 / transient 一次性）。" +
-			"不会立刻执行，只是登记。",
-			Params: map[string]any{"name": map[string]any{"type": "string"}, "prompt": map[string]any{"type": "string"},
-				"mode": map[string]any{"type": "string"}, "quota": map[string]any{"type": "integer"},
-				"cooldown": map[string]any{"type": "integer"},
-				"once":     map[string]any{"type": "boolean", "description": "触发一次后自动归档（给自己排的唤醒用它）"},
-				"ttl":      map[string]any{"type": "integer", "description": "多少小时内没触发就归档；once 时默认 48"},
-				"class":    map[string]any{"type": "string", "description": "standing=常驻（外部脚本长期引用）| transient=一次性"}},
-			Required: []string{"name", "prompt"},
-			Run:      runHookAdd},
-		{Name: "hook_list", Category: toolmeta.GroupChat,
-			Description: "列出已注册的钩子（名字 / 模式 / 配额 / 冷却 / 绑定会话 / 生命周期 / 已触发次数）", Run: runHookList},
-		{Name: "hook_rm", Category: toolmeta.GroupChat,
-			Description: "删掉一个钩子（之后 trigger 它会报「没有这个钩子」）",
-			Params:      map[string]any{"name": map[string]any{"type": "string"}}, Required: []string{"name"},
-			Run: runHookRemove},
+		{Name: "hook", Category: toolmeta.GroupChat,
+			Description: "钩子：注册 / 查看 / 删除「叫醒这个会话」的回调（action 决定做什么）。" +
+				"add 的典型用法是放在脚本后面 —— `systemd-run --user bash -c '<脚本> && xaihi trigger <名字>'`，" +
+				"脚本跑完自动回来，不用人盯。它只管「什么时候回来、回来后看到什么」，不写记忆、不记日记。" +
+				"一次性任务建议 uses=1；怕脚本挂了没人知道就加 ttl_h（到期未触发会归档并提醒）。",
+			Params: map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"add", "list", "rm"},
+					"description": "add=注册回调；list=列出已有的；rm=删除"},
+				"name": map[string]any{"type": "string",
+					"description": "钩子名（a-z0-9_-）。add 和 rm 必填"},
+				"prompt": map[string]any{"type": "string",
+					"description": "回来时看到的话。仅 add 必填（想静默就自己写「只做事，别说话」）"},
+				"uses": map[string]any{"type": "integer",
+					"description": "最多触发几次，0=不限（默认），1=一次性。仅 add"},
+				"ttl_h": map[string]any{"type": "integer",
+					"description": "多少小时内没被触发就归档并提醒，0=不限期（默认）。仅 add"},
+			},
+			Required: []string{"action"},
+			Run:      runHook},
 		{Name: "journal_write", Category: toolmeta.GroupPersist, Description: "写今天的日记（第一人称，记「今天发生了什么、我怎么想」）。" +
 			"一天一个文件、最多 500 字；事实性的东西用 memory_save，不要混进来。",
 			Params: map[string]any{"text": map[string]any{"type": "string"}}, Required: []string{"text"},
@@ -843,38 +839,45 @@ const hookChainHint = `钩子不会自己响，需要外部敲：xaihi trigger <
 ② N 分钟后 —— 定时唤醒：
    systemd-run --user --on-active=Nmin xaihi trigger <名字>`
 
-func runHookAdd(_ context.Context, args map[string]any, env *Env) (any, error) {
+// runHook：钩子的统一入口（action = add | list | rm）。
+//
+// 合并成一个工具的理由：三者是同一个对象上的方法，平铺成三个顶层工具
+// 会让工具列表越拉越长；参数收窄到 4 个 —— mode/quota/cooldown/class 都不再暴露：
+//
+//	mode      只往 prompt 后面加一句"静默触发"，让 prompt 自己写就行
+//	quota     防失控的硬闸（每天 10 次），模型不需要关心
+//	cooldown  固定 3 秒，触发太快直接报错
+//	class     = uses + ttl 的派生（standing / transient）
+func runHook(_ context.Context, args map[string]any, env *Env) (any, error) {
+	action := strings.TrimSpace(str(args, "action"))
+	switch action {
+	case "add", "":
+		return runHookAdd(args, env)
+	case "list":
+		return runHookList()
+	case "rm", "remove", "delete":
+		return runHookRemove(args)
+	}
+	return "✗ action 只能是 add / list / rm，收到：" + action, nil
+}
+
+func runHookAdd(args map[string]any, env *Env) (any, error) {
 	name := strings.TrimSpace(str(args, "name"))
 	prompt := strings.TrimSpace(str(args, "prompt"))
-	mode := strings.TrimSpace(str(args, "mode"))
-	if mode == "" {
-		mode = hook.ModeSpeak
-	}
-	// once=1 → transient 一次性（默认 48h 过期）；class=standing → 常驻
-	once := false
-	if v, ok := args["once"].(bool); ok {
-		once = v
-	}
-	class := strings.TrimSpace(str(args, "class"))
-	d := hook.Def{
-		Name: name, Prompt: prompt, Mode: mode,
-		QuotaPerDay: intArg(args, "quota", 0),
-		CooldownS:   intArg(args, "cooldown", 0),
-		ConvID:      env.ConvID, // 绑到当前会话：在哪儿交代的，就在哪儿回话
-		Once:        once,
-		Class:       class,
-	}
-	if once && class == "" {
-		d.Class = hook.ClassTransient
-	}
-	if once {
-		d.TTLH = int(intArg(args, "ttl", 0))
+	if name == "" || prompt == "" {
+		return "✗ add 需要 name 和 prompt", nil
 	}
 	// 注册入口只有这一个（CLI 的 hook add 已移除）：钩子的语义是"叫醒**这个**会话"，
-	// 没有会话就没有"这里"。env.ConvID=0 以前会静默写成 0（触发落进收件箱），
-	// 模型不知道自己没绑上 —— 现在明确拒绝。
+	// 没有会话就没有"这里"。
 	if env == nil || env.ConvID <= 0 {
-		return "✗ 这个上下文没有会话 id，钩子无处可回。请在对话里调用 hook_add（它会把当前会话记下来）。", nil
+		return "✗ 这个上下文没有会话 id，钩子无处可回。请在对话里调用 hook。", nil
+	}
+	d := hook.Def{
+		Name: name, Prompt: prompt,
+		Mode:    hook.ModeSpeak, // 新模型不再区分；老数据里的 silent 仍然照旧渲染
+		ConvID:  env.ConvID,
+		MaxUses: intArg(args, "uses", 0),
+		TTLH:    int(intArg(args, "ttl_h", 0)),
 	}
 	m, err := hookManager()
 	if err != nil {
@@ -884,23 +887,24 @@ func runHookAdd(_ context.Context, args map[string]any, env *Env) (any, error) {
 		return "✗ " + err.Error(), nil
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "已注册钩子 %s（%s，配额 %d/天，冷却 %ds，%s", d.Name, d.Mode,
-		d.QuotaOrDefault(), d.CooldownOrDefault(), d.ClassOr())
-	if d.Once {
-		b.WriteString("· once")
+	fmt.Fprintf(&b, "已注册钩子 %s（绑定会话 %s，", d.Name, convText(d.ConvID))
+	if d.MaxUses > 0 {
+		fmt.Fprintf(&b, "最多 %d 次", d.MaxUses)
+	} else {
+		b.WriteString("次数不限")
 	}
-	if d.ExpiresAt != "" {
-		b.WriteString("· 到期 " + d.ExpiresAt)
+	if d.TTLH > 0 {
+		fmt.Fprintf(&b, "，%d 小时内没触发就归档", d.TTLH)
+	} else {
+		b.WriteString("，不限期")
 	}
-	b.WriteString("）")
-	if d.ConvID > 0 {
-		b.WriteString(fmt.Sprintf("\n绑定会话 #%d —— 触发时写回这里", d.ConvID))
-	}
-	b.WriteString("\n" + hookChainHint)
+	b.WriteString("）。\n\n接到脚本后面：\n  systemd-run --user --unit=<任务名> bash -c '<你的脚本> && xaihi trigger " + d.Name + "'\n")
+	fmt.Fprintf(&b, "或定时：\n  systemd-run --user --on-active=Nmin xaihi trigger %s\n", d.Name)
+	b.WriteString("\n（它不会自己响——什么时候触发由外部决定。）")
 	return b.String(), nil
 }
 
-func runHookList(_ context.Context, _ map[string]any, _ *Env) (any, error) {
+func runHookList() (any, error) {
 	m, err := hookManager()
 	if err != nil {
 		return "✗ " + err.Error(), nil
@@ -911,22 +915,24 @@ func runHookList(_ context.Context, _ map[string]any, _ *Env) (any, error) {
 	}
 	var b strings.Builder
 	for _, d := range defs {
-		life := string(d.ClassOr())
-		if d.Once {
-			life += "·once"
+		life := "不限次"
+		if d.MaxUses > 0 {
+			life = fmt.Sprintf("最多 %d 次（已 %d）", d.MaxUses, d.FiredCount)
 		}
-		if d.ExpiresAt != "" {
-			life += "·到期 " + d.ExpiresAt
+		if d.TTLH > 0 {
+			life += fmt.Sprintf("，%dh 到期", d.TTLH)
 		}
-		fmt.Fprintf(&b, "- %s  %s  配额 %d/天  冷却 %ds  会话 %s  [%s]（已触发 %d 次）\n    %s\n",
-			d.Name, d.Mode, d.QuotaOrDefault(), d.CooldownOrDefault(),
-			convText(d.ConvID), life, d.FiredCount, oneLineTxt(d.Prompt))
+		b.WriteString(fmt.Sprintf("%s  [%s]  会话 %s\n  %s\n",
+			d.Name, life, convText(d.ConvID), oneLineTxt(d.Prompt)))
 	}
-	return strings.TrimRight(b.String(), "\n"), nil
+	return b.String(), nil
 }
 
-func runHookRemove(_ context.Context, args map[string]any, _ *Env) (any, error) {
+func runHookRemove(args map[string]any) (any, error) {
 	name := strings.TrimSpace(str(args, "name"))
+	if name == "" {
+		return "✗ rm 需要 name", nil
+	}
 	m, err := hookManager()
 	if err != nil {
 		return "✗ " + err.Error(), nil
@@ -934,7 +940,7 @@ func runHookRemove(_ context.Context, args map[string]any, _ *Env) (any, error) 
 	if err := m.Remove(name); err != nil {
 		return "✗ " + err.Error(), nil
 	}
-	return "已删除钩子 " + name, nil
+	return "已删除钩子 " + name + "（之后 trigger 它会报「没有这个钩子」）", nil
 }
 
 func convText(id int64) string {
