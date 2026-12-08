@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"strings"
 	"xaihi/internal/config"
 	"xaihi/internal/toolmeta"
 )
@@ -16,10 +15,10 @@ func ForProfile(reg map[string]*Spec, p config.Profile) map[string]*Spec {
 	selected := make(map[string]bool, len(p.Tools))
 	for _, name := range p.Tools {
 		selected[name] = true
-		// 兼容旧配置：hook_add / hook_list / hook_rm 2026-12-09 合并成了 hook。
-		// 老 profile 里写着旧名字时，只要勾了其中任意一个就放行 hook。
-		if strings.HasPrefix(name, "hook_") {
-			selected["hook"] = true
+		// 兼容旧配置：2026-12-09 把几个域的工具合并成了单个 action 型工具。
+		// 老 profile 里写着旧名字时，只要勾了其中任意一个就放行合并后的那个。
+		if merged, ok := legacyToolName[name]; ok {
+			selected[merged] = true
 		}
 	}
 	var persona config.PersonaProfile
@@ -77,4 +76,13 @@ func hasInput(input []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// legacyToolName：旧工具名 → 合并后的名字。
+// 只用于读老 profile，别在新代码里加条目（合并时顺手加一行即可）。
+var legacyToolName = map[string]string{
+	"hook_add": "hook", "hook_list": "hook", "hook_rm": "hook",
+	"kb_search": "kb", "kb_get": "kb",
+	"web_search": "web", "web_fetch": "web",
+	"todo_add": "todo", "todo_list": "todo", "todo_done": "todo",
 }

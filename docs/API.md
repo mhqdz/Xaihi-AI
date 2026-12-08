@@ -234,9 +234,8 @@ profile 里加一行即可：
 
 | 工具 | 作用 |
 |---|---|
-| `todo_add(what, at?)` | 记一条；`at` 支持 RFC3339 或 `2006-01-02 15:04` |
+| `todo(action, what?, at?, id?)` | `add` 记一条（`at` 支持 RFC3339 或 `2006-01-02 15:04`）/ `list` / `done` |
 | `todo_list()` | 列出（未完成在前，含到期时间） |
-| `todo_done(id)` | 标记完成（保留记录，不删） |
 
 未完成的（≤20 条）注入 system prompt。**不做后台扫描器**——到点提醒由外部脚本
 读 `todos.json` 后调 `xaihi trigger <钩子>` 驱动，提醒归你的云端待办管。
@@ -326,9 +325,9 @@ persistent 和图像能力，不依赖前端禁用。
 定义存 **xaihi.db 的 hooks 表**（2026-12 起，`hooks/*.json` 已废弃——文件通道被
 bash 手写绕过出过一次事故：抄旧模板把已删除的会话 id 带了进去）。
 
-`hook_add` / `hook_list` / `hook_rm`：和 CLI 操作同一张表，入口在对话里。
+`hook(action=add|list|rm)`：和 CLI 操作同一张表，入口在对话里。
 
-- `hook_add(name, prompt, mode?, quota?, cooldown?, once?, ttl?, class?)`
+- `hook(action="add", name, prompt, uses?, ttl_h?)`
   会把**当前会话 id** 写进 `conv_id`；
 - 触发时写回那个会话；会话不存在/没绑定 → 落到收件箱（观察会话）；
 - 生命周期是**类别**不是倒计时：
@@ -376,7 +375,7 @@ curl -s --unix-socket ~/.data/xaihi/xaihi.sock \
 
 | | 注册（配置层） | 触发（运行层） |
 |---|---|---|
-| 怎么做 | 对话内的 `hook_add` 工具 | `POST /api/trigger` / `xaihi trigger` |
+| 怎么做 | 对话内的 `hook` 工具（action=add） | `POST /api/trigger` / `xaihi trigger` |
 | 需要什么权限 | 已在对话里（已认证） | 只连本机端口 |
 | 生效时机 | 立刻（写库，5 秒内被 Watch 读到） | 立刻（异步跑一轮） |
 

@@ -1,3 +1,0 @@
-#!/bin/bash
-set -o pipefail
-exec "$HOME/.local/bin/kb" get "$XAIHI_ARG_ID"

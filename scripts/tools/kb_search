@@ -1,5 +1,0 @@
-#!/bin/bash
-# 外置插件：kb search（参数来自 XAIHI_ARG_*）
-set -o pipefail
-n="${XAIHI_ARG_MAX_RESULTS:-5}"
-exec "$HOME/.local/bin/kb" search "$XAIHI_ARG_QUERY" -n "$n"

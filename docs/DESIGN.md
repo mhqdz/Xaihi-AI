@@ -41,7 +41,7 @@ Go 的 `plugin` 平台与构建耦合；要插件化只能"独立进程 + 协议
 | 层 | 工具 | 定义位置 | 生效方式 |
 |---|---|---|---|
 | 内置 | `bash` / `screenshot` / `recall` / `view_image` / `spawn_task` | `internal/tools/tools.go`（Spec） | 编译期 |
-| 外置插件 | `kb_search` / `kb_get` / `web_search` / `web_fetch`（以及以后新增） | `~/.data/xaihi/tools.d/*.json` + 脚本 | 每次请求重建 registry，改完即生效 |
+| 外置插件 | `kb` / `web`（各是一个 action 型工具，2026-12-09 由 4 个合并） | `~/.data/xaihi/tools.d/*.json` + 脚本 | 每次请求重建 registry，改完即生效 |
 
 为什么不走 Go `plugin`：平台与构建参数耦合、无法热重载；我们只需要"独立进程 + 协议"。
 
@@ -50,7 +50,7 @@ Go 的 `plugin` 平台与构建耦合；要插件化只能"独立进程 + 协议
 ```bash
 # 清单 command 直接 exec（不经 shell，避免注入）
 # 参数以环境变量传入，脚本无需解析 JSON
-AGENTD_ARG_QUERY="xaihi" ./scripts/tools/kb_search
+XAIHI_ARG_ACTION=search XAIHI_ARG_QUERY="xaihi" ./scripts/tools/kb
 # 也可从 stdin 读 {"tool":"…","args":{…}}
 ```
 ```

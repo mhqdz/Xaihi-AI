@@ -1,0 +1,17 @@
+#!/bin/bash
+# 联网插件：action=search|fetch（2026-12-09 由 web_search/web_fetch 合并）
+set -o pipefail
+case "${XAIHI_ARG_ACTION:-search}" in
+  search)
+    args=("search" "$XAIHI_ARG_QUERY" "-n" "${XAIHI_ARG_N:-8}")
+    [ -n "$XAIHI_ARG_TIME_RANGE" ] && args+=(--range "$XAIHI_ARG_TIME_RANGE")
+    exec "$HOME/.local/bin/websvc" "${args[@]}" ;;
+  fetch)
+    args=(fetch)
+    while IFS= read -r u; do [ -n "$u" ] && args+=("$u"); done <<< "$XAIHI_ARG_URLS"
+    [ "$XAIHI_ARG_RAW" = "true" ] && args+=(--raw)
+    [ -n "$XAIHI_ARG_OFFSET" ] && args+=(--offset "$XAIHI_ARG_OFFSET")
+    [ -n "$XAIHI_ARG_MAX_CHARS" ] && args+=(--max-chars "$XAIHI_ARG_MAX_CHARS")
+    exec "$HOME/.local/bin/websvc" "${args[@]}" ;;
+  *) echo "✗ action 只能是 search 或 fetch，收到：${XAIHI_ARG_ACTION}" >&2; exit 2 ;;
+esac

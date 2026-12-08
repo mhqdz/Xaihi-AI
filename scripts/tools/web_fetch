@@ -1,9 +1,0 @@
-#!/bin/bash
-set -o pipefail
-args=(fetch)
-# urls 以换行分隔传入
-while IFS= read -r u; do [ -n "$u" ] && args+=("$u"); done <<< "$XAIHI_ARG_URLS"
-[ "$XAIHI_ARG_RAW" = "true" ] && args+=(--raw)
-[ -n "$XAIHI_ARG_OFFSET" ] && args+=(--offset "$XAIHI_ARG_OFFSET")
-[ -n "$XAIHI_ARG_MAX_CHARS" ] && args+=(--max-chars "$XAIHI_ARG_MAX_CHARS")
-exec "$HOME/.local/bin/websvc" "${args[@]}"

@@ -1,0 +1,17 @@
+{
+  "name": "web",
+  "description": "联网：action=search 搜索 / fetch 抓网页正文。境外资源要走代理（脚本里已处理）。",
+  "params": {
+    "action": { "type": "string", "enum": ["search", "fetch"], "description": "search=搜索；fetch=抓取正文" },
+    "query": { "type": "string", "description": "搜索词。仅 search 必填" },
+    "n": { "type": "integer", "description": "条数，默认 8。仅 search" },
+    "time_range": { "type": "string", "description": "时间范围（day/month/year）。仅 search" },
+    "urls": { "type": "string", "description": "一个或多个 URL，换行分隔。仅 fetch 必填" },
+    "raw": { "type": "boolean", "description": "要原始 HTML。仅 fetch" },
+    "offset": { "type": "integer", "description": "从第几个字符开始。仅 fetch" },
+    "max_chars": { "type": "integer", "description": "最多取多少字符。仅 fetch" }
+  },
+  "required": ["action"],
+  "command": ["@REPO@/scripts/tools/web"],
+  "timeoutMs": 60000
+}

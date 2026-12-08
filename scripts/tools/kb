@@ -1,0 +1,8 @@
+#!/bin/bash
+# 知识库插件：action=search|get（2026-12-09 由 kb_search/kb_get 合并）
+set -o pipefail
+case "${XAIHI_ARG_ACTION:-search}" in
+  search) exec "$HOME/.local/bin/kb" search "$XAIHI_ARG_QUERY" -n "${XAIHI_ARG_MAX_RESULTS:-5}" ;;
+  get)    exec "$HOME/.local/bin/kb" get "$XAIHI_ARG_ID" ;;
+  *) echo "✗ action 只能是 search 或 get，收到：${XAIHI_ARG_ACTION}" >&2; exit 2 ;;
+esac

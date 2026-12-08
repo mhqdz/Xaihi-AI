@@ -170,16 +170,18 @@ func Registry() map[string]*Spec {
 			"一天一个文件、最多 500 字；事实性的东西用 memory_save，不要混进来。",
 			Params: map[string]any{"text": map[string]any{"type": "string"}}, Required: []string{"text"},
 			Run: runJournalWrite},
-		{Name: "todo_add", Category: toolmeta.GroupTodo, Description: "记一条待办（以后该提醒他的事）。" +
-			"what 是要提醒的内容，at 是到期时间（RFC3339 或 2006-01-02 15:04，留空 = 不指定时间）。" +
-			"它不会自己响 —— 到点提醒由外部脚本读 todos.json 触发。",
-			Params:   map[string]any{"what": map[string]any{"type": "string"}, "at": map[string]any{"type": "string"}},
-			Required: []string{"what"}, Run: runTodoAdd},
-		{Name: "todo_list", Category: toolmeta.GroupTodo, Description: "列出待办（未完成在前，含到期时间与完成状态）",
-			Run: runTodoList},
-		{Name: "todo_done", Category: toolmeta.GroupTodo, Description: "把一条待办标记为完成",
-			Params: map[string]any{"id": map[string]any{"type": "string"}}, Required: []string{"id"},
-			Run: runTodoDone},
+		{Name: "todo", Category: toolmeta.GroupTodo,
+			Description: "待办：action=add 记一条 / list 列出 / done 标记完成。" +
+				"what 是要提醒的内容，at 是到期时间（RFC3339 或 2006-01-02 15:04，留空=不指定）。" +
+				"它不会自己响 —— 到点提醒由外部脚本读 todos.json 触发。",
+			Params: map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"add", "list", "done"},
+					"description": "add=记一条；list=列出；done=标记完成"},
+				"what": map[string]any{"type": "string", "description": "要提醒的内容。仅 add 必填"},
+				"at":   map[string]any{"type": "string", "description": "到期时间。仅 add，可留空"},
+				"id":   map[string]any{"type": "string", "description": "待办 id（list 里能看到）。仅 done 必填"},
+			},
+			Required: []string{"action"}, Run: runTodo},
 		{Name: "memory_list", Category: toolmeta.GroupPersona, Description: "列出当前人格的 active 记忆，含名字、类型、依据、来源、revision、正文。" +
 			"回答「你记得什么」、准备忘掉某条或用 memory_supersede 替换之前用。",
 			Params: map[string]any{}, Run: runMemoryList},
@@ -976,8 +978,23 @@ func parseTodoAt(v string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("时间看不懂：%q（用 2026-11-11T09:00:00+08:00 或 2026-11-11 09:00）", v)
 }
 
-func runTodoAdd(_ context.Context, args map[string]any, env *Env) (any, error) {
+func runTodo(_ context.Context, args map[string]any, env *Env) (any, error) {
+	switch strings.TrimSpace(str(args, "action")) {
+	case "add", "":
+		return todoAdd(args, env)
+	case "list":
+		return todoList()
+	case "done":
+		return todoDone(args)
+	}
+	return "✗ action 只能是 add / list / done，收到：" + str(args, "action"), nil
+}
+
+func todoAdd(args map[string]any, env *Env) (any, error) {
 	what := strings.TrimSpace(str(args, "what"))
+	if what == "" {
+		return "✗ add 需要 what", nil
+	}
 	at, err := parseTodoAt(str(args, "at"))
 	if err != nil {
 		return "✗ " + err.Error(), nil
@@ -993,7 +1010,7 @@ func runTodoAdd(_ context.Context, args map[string]any, env *Env) (any, error) {
 	return fmt.Sprintf("已记下待办 %s：%s（%s）", it.ID, it.What, when), nil
 }
 
-func runTodoList(_ context.Context, _ map[string]any, _ *Env) (any, error) {
+func todoList() (any, error) {
 	items, err := todoStore().List()
 	if err != nil {
 		return "✗ " + err.Error(), nil
@@ -1016,8 +1033,11 @@ func runTodoList(_ context.Context, _ map[string]any, _ *Env) (any, error) {
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
-func runTodoDone(_ context.Context, args map[string]any, _ *Env) (any, error) {
+func todoDone(args map[string]any) (any, error) {
 	id := strings.TrimSpace(str(args, "id"))
+	if id == "" {
+		return "✗ done 需要 id", nil
+	}
 	if err := todoStore().Done(id); err != nil {
 		return "✗ " + err.Error(), nil
 	}

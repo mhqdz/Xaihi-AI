@@ -1,0 +1,13 @@
+{
+  "name": "kb",
+  "description": "本机知识库（权威事实与经验）。action=search 检索 / get 取全文。写知识库前先读约定：kb help --write。",
+  "params": {
+    "action": { "type": "string", "enum": ["search", "get"], "description": "search=按关键词检索；get=按 id 取全文" },
+    "query": { "type": "string", "description": "关键词。仅 search 必填" },
+    "id": { "type": "string", "description": "条目 id（文件名前两位，如 0004）。仅 get 必填" },
+    "max_results": { "type": "integer", "description": "条数，默认 5。仅 search" }
+  },
+  "required": ["action"],
+  "command": ["@REPO@/scripts/tools/kb"],
+  "timeoutMs": 20000
+}
