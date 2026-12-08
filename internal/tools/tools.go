@@ -168,7 +168,7 @@ func Registry() map[string]*Spec {
 			Run:      runHook},
 		{Name: "journal_write", Category: toolmeta.GroupPersist, Description: "写今天的日记（第一人称，记「今天发生了什么、我怎么想」）。" +
 			"一天一个文件、最多 500 字；事实性的东西用 memory_save，不要混进来。",
-			Params: map[string]any{"text": map[string]any{"type": "string"}}, Required: []string{"text"},
+			Params: map[string]any{"text": map[string]any{"type": "string", "description": "第一人称日记正文，最多 500 字"}}, Required: []string{"text"},
 			Run: runJournalWrite},
 		{Name: "todo", Category: toolmeta.GroupTodo,
 			Description: "待办：action=add 记一条 / list 列出 / done 标记完成。" +
@@ -208,8 +208,8 @@ func Registry() map[string]*Spec {
 			}, Required: []string{"name", "body"}, Run: runWikiWrite},
 		{Name: "wiki_delete", Category: toolmeta.GroupPersona, Description: "删除当前人格的一页派生索引（不影响 memory、transcripts 或 kb）；必须带最近读取的 revision。",
 			Params: map[string]any{
-				"name":     map[string]any{"type": "string"},
-				"revision": map[string]any{"type": "string"},
+				"name":     map[string]any{"type": "string", "description": "wiki_list / wiki_search 返回的页面名"},
+				"revision": map[string]any{"type": "string", "description": "wiki_read 返回的当前 revision，用于防止误删并发修改"},
 			}, Required: []string{"name", "revision"}, Run: runWikiDelete},
 		{Name: "recall", Description: "在**本会话**历史里检索（不跨会话）。默认在消息正文里按关键词 OR 匹配，返回命中的片段与序号。" +
 			"需要正则时加 re=true（Go RE2 语法，示例: (鹈鹕|pelican).*(车|bike)）。" +
