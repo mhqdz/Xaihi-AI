@@ -247,7 +247,9 @@ export default function App() {
   const [inputH, setInputH] = useState(() => Number(localStorage.getItem('inputH')) || (typeof window !== 'undefined' && window.innerWidth < 1400 ? 52 : 92))
   const hDrag = useRef(null)
   // 中止/主动停止都按会话记：A、B 同时跑时，在 B 点停止不能把 A 的连接断掉
-  const abortByConv = useRef(new Map())      // conv key → AbortController
+  const abortByConv = useRef(new Map())
+  const followingRef = useRef(new Set())   // 当前正在跟着的会话流（避免重复 attach）
+  const attachRef = useRef(null)           // 指向最新的 attachStream（给 [] 依赖的轮询用）      // conv key → AbortController
   const abortedConvs = useRef(new Set())     // 用户主动中止过的 conv key（闭包里读 ref）
   const [pendingTools, setPendingTools] = useState({})   // conv key → [正在执行的工具]
   const [runningConvs, setRunningConvs] = useState(() => new Set())   // 正在跑的会话 key
@@ -705,26 +707,40 @@ export default function App() {
   useEffect(() => { localStorage.setItem('effort', effort) }, [effort])
   // 中止的转圈：busy 落定就收起（正常 1s 内），15s 兜底防止后端卡住时一直转
   useEffect(() => { if (!busy) setStopping(false) }, [busy])
-  // 运行态校准：后台会话在用户切走后结束（没人 attach 收尾）时，
-  // 这里跟 /api/running 对一次，别让按钮/状态一直以为它还在跑。
+  // 运行态同步：**双向**。
+  //
+  // 以前这里只在 runningConvs.size > 0 时才跑，作用是"把已经结束的清掉"；
+  // 于是后端自己起的一轮（hook 触发、outbox 投递、另一个标签页）前端永远发现不了 ——
+  // 表现就是：模型明明在跑（/api/running 有它），按钮却还是禁用的「发送」，
+  // 既没有「中止」也没有「插话」，正文也不动（U-2 的真实原因）。
+  //
+  // 现在无条件轮询：发现当前会话在跑、而且不是本标签页发起的 → 接上它的流，
+  // 这样中止按钮和实时输出都会出现。
   useEffect(() => {
-    if (runningConvs.size === 0) return
     let stop = false
     const tick = async () => {
+      if (document.hidden) return                    // 后台标签页不轮询
       const ids = await api('/api/running').catch(() => null)
       if (stop || !ids) return
       const live = new Set((ids || []).map(String))
+      const cid = convIdRef.current ? String(convIdRef.current) : ''
+      if (cid && live.has(cid) && !followingRef.current.has(cid) && !abortByConv.current.has(cid)) {
+        followingRef.current.add(cid)
+        attachRef.current(cid)                       // 用 ref 调，避免闭包拿到旧的 attachStream
+      }
       setRunningConvs(prev => {
         const next = new Set()
         for (const k of prev) if (k.startsWith('pending:') || live.has(k)) next.add(k)
+        for (const k of live) next.add(k)            // ← 新增：把后端在跑的也纳入
         let same = next.size === prev.size
         if (same) for (const k of prev) if (!next.has(k)) { same = false; break }
         return same ? prev : next
       })
     }
     const t = setInterval(tick, 5000)
+    tick()                                           // 进页面/切会话后先对一次
     return () => { stop = true; clearInterval(t) }
-  }, [runningConvs.size])
+  }, [])
   useEffect(() => {
     if (!stopping) return
     const t = setTimeout(() => setStopping(false), 15000)
@@ -857,6 +873,8 @@ export default function App() {
 
 
   // D：SSE 断点续传 —— 刷新后从后端缓冲继续接收（不在前端存状态）
+  attachRef.current = attachStream
+
   // D：SSE 断点续传 —— 后端还在跑就一直跟着；断流/404 时重连，绝不"假装结束"
   // 标尺刻度间距：默认 12px，但轮次多到装不下时按比例压缩。
   // 200 轮的会话会渲染 200 条刻度，12px 间距下总高 2789px —— 视口只有 914px，
@@ -871,10 +889,11 @@ export default function App() {
   })()
 
   // baseline：msgs 里已经有的本回合工具卡数量（刷新/重连从 from=0 重放时跳过）
-  const attachStream = async (id, baseline = 0) => {
+  async function attachStream(id, baseline = 0) {
     const sleep = (ms) => new Promise(r => setTimeout(r, ms))
     const running = async () => ((await api('/api/running').catch(() => [])) || []).includes(String(id))
     const key = String(id)
+    followingRef.current.add(key)
     let live = { role: 'assistant', content: '', reasoning: '', at: now(), seq: 0 }
     let pushTimer = null
     let done = false
@@ -888,6 +907,7 @@ export default function App() {
     }
     const viewing = () => convIdRef.current === id
     const finish = async (msg) => {
+      followingRef.current.delete(key)
       setPending(key, [])
       if (done) return
       done = true

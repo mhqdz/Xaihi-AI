@@ -1233,8 +1233,32 @@ select count(*) from messages where conv_id=1471 and tool_calls like '%journalct
 
 ### U-2 生成过程中看不到「中止」按钮
 
-**状态（2026-12-08）**：❌ 仍未修。按钮逻辑没动过（`web/src/App.jsx` 里仍是
-"输入框有文字就换成插话按钮"，此时点不到中止）。修法见本节末尾。
+**状态（2026-12-09）**：✅ 已修 —— 但**根因不是按钮逻辑**，是运行态同步只有一个方向（见下）。
+
+**真正的根因**：`App.jsx` 里同步 `/api/running` 的那个 effect 开头写着
+
+```js
+if (runningConvs.size === 0) return     // 前端不认为有东西在跑 → 根本不查
+```
+
+于是**后端自己起的一轮**（hook 触发 / outbox 投递 / 另一个标签页）前端永远发现不了：
+模型在跑，按钮却还是禁用的「发送」——既没有「中止」也没有「插话」，正文也不动。
+
+实测（headless Firefox，hook 绑到正在看的会话 1495）：
+
+```
+/api/running → ["1495"]                     后端确实在跑
+修复前         aria="发送" disabled=true      threadLen 1675，8 秒没变
+修复后 4s      aria="中断" disabled=false     threadLen 1675 → 3736（输出实时进来）
+修复后 14s     aria="发送"                    这轮结束，自动落定
+```
+
+**修法**：
+1. 轮询改成**双向**（不再因 `size === 0` 跳过），把后端在跑的 id 也并进 `runningConvs`；
+2. 发现「当前会话在跑、但不是本标签页发起的」→ 自动 `attachStream`，实时输出与中止按钮一起回来；
+3. 用 `followingRef` 防止重复 attach，`attachRef` 解决 `[]` 依赖拿到旧闭包的问题
+   （`attachStream` 因此从 const 箭头改成函数声明，靠提升避免 TDZ）；
+4. 标签页隐藏时（`document.hidden`）不轮询。
 
 **现象**（2026-12-01，conv 1471）：模型正在生成、工具在跑，但输入框右侧没有「中止」按钮，
 点不到停止入口，只能等它跑完。
