@@ -346,32 +346,6 @@ systemd-run --user --unit=<任务名> bash -c '<你的脚本> && xaihi trigger <
 systemd-run --user --on-active=Nmin xaihi trigger <名字>
 ```
 
-#### 已知问题：CLI 注册的钩子唤醒不了发起它的会话（2026-12-04，未修）
-
-现象：脚本尾部按上文接 `xaihi trigger <名字>`，钩子确实触发了（`hooks.fired_count` +1、
-`fired_at` 有值），但发起任务的 agent 会话没有被唤醒，什么都没发生。
-
-原因：唤醒目标看 `hooks.conv_id`，而 **CLI 的 `xaihi hook add` 没有 `--conv` 参数**
-（用法只有 `--prompt --mode --quota --cooldown --once --ttl --class`），注册出来
-`conv_id = 0`。0 等于没绑定，触发只会按上文落到「观察」会话（`kind=watch`），
-不会回到发起任务的那个会话。对比：对话内的 `hook_add` 工具会把当前会话 id 写进
-`conv_id`，所以工具注册的钩子能唤醒。
-
-实测数据（`xaihi.db` 的 hooks 表）：
-```
-name=qw4-vision  conv_id=0  quota=0  cooldown=0  fired_count=1
-fired_at=2026-12-04T22:37:38  status=active
-# 同一张表里由 JSON 导入的 h3-w4a8-watch：conv_id=1445，能唤醒
-```
-
-（已澄清）`--quota` 不传时表里存 0，但 0 表示"用默认值 10"，不是"零配额"：
-运行时走 `Def.quota()`，`QuotaPerDay > 0` 才用显式值。
-
-绕法（在修好之前）：
-- 任务在对话里发起时，用 `hook_add` 工具注册，不要用 CLI；
-- 或脚本只留一个标记文件，下次对话开始时自己查；
-- 不要为了这个直接 UPDATE `xaihi.db`（数据归 xaihi 维护，与 kb 的 .kbx 同一规矩）。
-
 ### 触发器：本地 socket（**不在 TCP 上**）
 
 **判断"什么时候醒"不归 agent 管。** 定时、进程出现/消失、文件变化都是确定性的，
@@ -402,20 +376,35 @@ curl -s --unix-socket ~/.data/xaihi/xaihi.sock \
 
 | | 注册（配置层） | 触发（运行层） |
 |---|---|---|
-| 怎么做 | `xaihi hook add …` / `hook rm` | `POST /api/trigger` / `xaihi trigger` |
-| 需要什么权限 | **本地 shell** | 只连本机端口 |
-| 生效时机 | 5 秒内自动重载 | 立刻（异步跑一轮） |
+| 怎么做 | 对话内的 `hook_add` 工具 | `POST /api/trigger` / `xaihi trigger` |
+| 需要什么权限 | 已在对话里（已认证） | 只连本机端口 |
+| 生效时机 | 立刻（写库，5 秒内被 Watch 读到） | 立刻（异步跑一轮） |
 
-**注册只走 CLI，不提供 HTTP 接口**：任何能访问 `127.0.0.1:18400` 的程序都能调
-`/api/trigger`，如果注册也走 HTTP，那就等于它们能给 agent 装一个永久钩子 —— 一条提权路径。
-CLI 需要的是本地 shell 权限，边界清楚得多。
+**注册只有一条路：会话内工具。** 理由不是权限，是语义 —— 钩子的定义是
+"触发时叫醒**这个**会话"，而"这个"只有会话里有。CLI 注册没有会话可绑，
+只能写 `conv_id=0`（=收件箱），模型和用户都不会察觉，是纯粹的歧义来源。
+
+> 2026-12-09 移除了 `xaihi hook add`：仓库里的部署脚本和 systemd 单元
+> **没有一个**用它（它们只调 `xaihi trigger`），它只存在于自己的帮助文本里。
+> `xaihi hook list` / `hook rm` 保留（读取与清理不需要会话）。
+
+**调度也不在 xaihi 里**：定时归 systemd timer / cron，进程/文件事件归它们的原生机制；
+它们只负责按名字调 trigger。**没有 HTTP 注册端点** —— 能连 `127.0.0.1:18400`
+的程序只能触发已有钩子，不能安装新的。
 
 **定义落在 `xaihi.db` 的 `hooks` 表，不是文件**（文件通道已废弃：曾经被
 `bash cat > hooks/x.json` 绕过，抄旧模板把已删除的会话 id 带了进去）。
 
+在对话里（agent 自己调，或你让它调）：
+
+```
+hook_add(name="game-exit", prompt="我从游戏退出来了。看看有没有该提醒我的。",
+         mode="speak", quota=10, cooldown=3)
+```
+
+查看与删除仍走 CLI：
+
 ```bash
-xaihi hook add game-exit --prompt "我从游戏退出来了。看看有没有该提醒我的。" \
-  --mode speak --quota 10 --cooldown 3
 xaihi hook list
 xaihi hook rm game-exit
 ```

@@ -15,7 +15,8 @@
 //
 // 定义存 xaihi.db 的 hooks 表（此前是目录散文件，agent 用 bash 绕过工具手写
 // 曾把一个已删除的会话 id 抄进去 —— 见 docs/AUDIT.md 的 hook 事故）。
-// 文件通道已关闭，注册只走 hook_add / xaihi hook add。
+// 文件通道已关闭；注册只走对话内的 hook_add 工具（它会把当前会话记进 conv_id）。
+// 调度归 systemd/cron，触发归 xaihi trigger / /api/trigger —— 这两件事都不该进 xaihi。
 //
 // 生命周期是类别不是倒计时：
 //
@@ -384,7 +385,7 @@ func (m *Manager) Used(name string) int {
 
 // ---------- 注册（只走这里；文件通道已关闭，见包注释） ----------
 
-// Add 校验并入库（hook_add / xaihi hook add 都走它）。
+// Add 校验并入库（只有对话内的 hook_add 工具会调它）。
 func (m *Manager) Add(d Def) error {
 	if err := Validate(d); err != nil {
 		return err

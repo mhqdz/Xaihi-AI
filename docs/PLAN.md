@@ -129,6 +129,29 @@ type Hooks struct {
 **还没做**：钩子化（`PreRequest/PreStep/PostTool`）、把 `buildSurface/maybeSummarize`
 挪进去。等真有第三个注入需求时再做，避免提前抽象。
 
+### 3.3b 钩子：注册收口到会话内工具（2026-12-09）
+
+**决定**：移除 `xaihi hook add`，注册只保留对话内的 `hook_add` 工具；
+`hook list` / `hook rm` / `trigger` 仍留在 CLI。
+
+**理由**：钩子的定义是"触发时叫醒**这个**会话"，而"这个"只有会话里有。
+CLI 注册没有会话可绑，只能写 `conv_id=0`（=收件箱）—— 用户和模型都不会察觉，
+这正是"以为绑上了、实际落进收件箱"那类问题的来源。
+
+**证据**：移除前全仓检索，**没有任何部署脚本或 systemd 单元调用 `xaihi hook add`**
+（`xaihi-test-ping.service` / `xaihi-weekly-report.service` 只调 `xaihi trigger`）。
+它只存在于自己的帮助文本和文档里。
+
+**分层从此明确**：
+
+| 谁 | 做什么 | 在哪 |
+|---|---|---|
+| 调度 | 定时/事件 | systemd timer、cron、inotify —— **不在 xaihi 里** |
+| 注册 | "叫醒哪个会话、说什么" | 对话内 `hook_add` |
+| 触发 | 按名字叫醒 | `xaihi trigger` / `POST /api/trigger` |
+
+**配套**：`hook_add` 在 `env.ConvID <= 0` 时直接拒绝并说明原因（以前静默写 0）。
+
 ### 3.4 部署脚本（F-1 已重写并验证）
 
 `scripts/deploy.sh` 在 F-1 里重写过：之前的版本还指向已删除的 `cmd/agentd`，

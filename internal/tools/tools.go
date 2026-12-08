@@ -870,6 +870,12 @@ func runHookAdd(_ context.Context, args map[string]any, env *Env) (any, error) {
 	if once {
 		d.TTLH = int(intArg(args, "ttl", 0))
 	}
+	// 注册入口只有这一个（CLI 的 hook add 已移除）：钩子的语义是"叫醒**这个**会话"，
+	// 没有会话就没有"这里"。env.ConvID=0 以前会静默写成 0（触发落进收件箱），
+	// 模型不知道自己没绑上 —— 现在明确拒绝。
+	if env == nil || env.ConvID <= 0 {
+		return "✗ 这个上下文没有会话 id，钩子无处可回。请在对话里调用 hook_add（它会把当前会话记下来）。", nil
+	}
 	m, err := hookManager()
 	if err != nil {
 		return "✗ " + err.Error(), nil

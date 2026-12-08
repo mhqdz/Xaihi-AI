@@ -250,52 +250,6 @@ func main() {
 					d.Name, d.Mode, d.QuotaOrDefault(), d.CooldownOrDefault(),
 					hookConv(d.ConvID), life, d.FiredCount, oneLine(d.Prompt))
 			}
-		case "add":
-			if len(args) < 2 {
-				fatal(fmt.Errorf("用法: xaihi hook add <名字> --prompt [..] [--mode speak|silent] [--quota 10] [--cooldown 3] [--once] [--ttl 48] [--class standing]"))
-			}
-			name := args[1]
-			d := hook.Def{Name: name, Mode: "speak"}
-			for i := 2; i < len(args); i++ {
-				val := func(k string) string {
-					if i+1 < len(args) {
-						return args[i+1]
-					}
-					return ""
-				}
-				switch args[i] {
-				case "--prompt", "-p":
-					d.Prompt = val("")
-					i++
-				case "--mode":
-					d.Mode = val("")
-					i++
-				case "--quota":
-					fmt.Sscanf(val(""), "%d", &d.QuotaPerDay)
-					i++
-				case "--cooldown":
-					fmt.Sscanf(val(""), "%d", &d.CooldownS)
-					i++
-				case "--ttl":
-					fmt.Sscanf(val(""), "%d", &d.TTLH)
-					i++
-				case "--class":
-					d.Class = val("")
-					i++
-				case "--once":
-					d.Once = true
-				}
-			}
-			if err := m.Add(d); err != nil {
-				fatal(err)
-			}
-			fmt.Printf("已注册钩子 %s（%s，配额 %d/天，%s）\n", d.Name, d.Mode, d.QuotaOrDefault(), d.ClassOr())
-			if d.ConvID > 0 {
-				fmt.Printf("绑定会话 #%d\n", d.ConvID)
-			}
-			fmt.Println("钩子不会自己响。两种接法：")
-			fmt.Printf("  跟在脚本后：systemd-run --user --unit=<任务> bash -c '<脚本> && xaihi trigger %s'\n", d.Name)
-			fmt.Printf("  N 分钟后：  systemd-run --user --on-active=Nmin xaihi trigger %s\n", d.Name)
 		case "rm", "remove":
 			if len(args) < 2 {
 				fatal(fmt.Errorf("用法: xaihi hook rm <名字>"))
@@ -305,7 +259,7 @@ func main() {
 			}
 			fmt.Printf("已删除钩子 %s\n", args[1])
 		default:
-			fatal(fmt.Errorf("用法: xaihi hook [list | add <名字> --prompt … | rm <名字>]"))
+			fatal(fmt.Errorf("用法: xaihi hook [list | rm <名字>]"))
 		}
 	case "trigger":
 		if len(args) == 0 {
