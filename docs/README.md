@@ -10,7 +10,7 @@
 | 设计理念：为什么这样做（插件两层、上下文口径、生成保险、设置分层） | [DESIGN.md](DESIGN.md) |
 | 前端视觉约定：色阶 / 字体 / 卡片 / 消息三态 / 右栏 / 按钮 / 坑 | [UI.md](UI.md) |
 | **计划与待办**：当前待办（带验收与依赖）+ 历史决策记录 | [PLAN.md](PLAN.md) |
-| **全局 system prompt**：默认版本与可复制的本地编辑副本 | [XAIHI-SYSTEM-PROMPT.md](XAIHI-SYSTEM-PROMPT.md) |
+| **全局 system prompt**：内置模板在 `internal/config/default-system-prompt.md`，运行时副本在 `~/.data/xaihi/system-prompt.md` | 代码 / 本机文件 |
 | **缺陷登记**：P0/P1/P2 历史审计 + 待修（U-1/U-2）+ 已修（U-3/U-4） | [AUDIT.md](AUDIT.md) |
 | 交接与唤醒功能：配方 / 子会话 / outbox / 失败矩阵 | [HANDOFF.md](HANDOFF.md) |
 | 踩坑记录：现象 → 原因 → 修法 | [REPAIR.md](REPAIR.md) |
