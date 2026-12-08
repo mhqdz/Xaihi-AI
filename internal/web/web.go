@@ -187,6 +187,37 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, 405, map[string]string{"error": "GET/PUT only"})
 		}
 	})
+	mux.HandleFunc("/api/system-prompt", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, 200, map[string]any{
+				"text": config.LoadSystemPrompt(),
+				"path": config.SystemPromptPath(),
+			})
+		case http.MethodPut, http.MethodPost:
+			var in struct {
+				Text string `json:"text"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+			if err := config.SaveSystemPrompt(in.Text); err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			// 清掉按 profile 缓存的 Agent；下一次请求用新的全局提示。
+			// 用同一把 agMu，避免编辑提示时新请求拿到半旧半新的配置。
+			s.agMu.Lock()
+			s.cfg.System = strings.TrimSpace(in.Text)
+			s.agents = map[string]agentEntry{}
+			systemText := s.cfg.System
+			s.agMu.Unlock()
+			writeJSON(w, 200, map[string]any{"text": systemText, "path": config.SystemPromptPath()})
+		default:
+			writeJSON(w, 405, map[string]string{"error": "GET/PUT only"})
+		}
+	})
 	mux.HandleFunc("/api/plugins", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost && r.Method != http.MethodPut {
 			writeJSON(w, 405, map[string]string{"error": "POST/PUT only"})
@@ -899,7 +930,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if profName == "" && existing != nil {
 		profName = existing.Profile
 	}
-	ag := s.a
+	defaultProfile := s.a.Profile()
+	ag := s.agentFor(defaultProfile)
 	if profName != "" {
 		if prof, ok := config.GetProfile(profName); ok {
 			ag = s.agentFor(prof)

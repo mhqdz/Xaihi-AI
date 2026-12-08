@@ -1357,6 +1357,9 @@ pre.out{display:block;margin:.25rem 0 0;max-width:100%;max-height:11rem;overflow
 .msg.pending-tool::before{display:none}
 .msg.pending-tool .mhead b::after{content:"";animation:none}
 .ui-quips{width:100%;box-sizing:border-box;min-height:6rem;margin:.35rem 0 .25rem;padding:.4rem .5rem;
+}
+.system-prompt-editor{min-height:14rem}
+.ui-quips{
   border:1px solid var(--line);background:#fff;font:inherit;font-size:.72rem;line-height:1.7;
   resize:vertical;white-space:pre}
 .think-sum .num{font-variant-numeric:tabular-nums}

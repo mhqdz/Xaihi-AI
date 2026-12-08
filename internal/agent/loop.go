@@ -172,10 +172,16 @@ func (a *Agent) flushInterjects(t *Turn) {
 // 所以**不要往这里加时间/随机值/每轮统计**：时间走 injectClock 的尾部注入。
 // clock_test.go 有一条断言盯着这件事。
 func (a *Agent) buildSystem(c *store.Conversation, memText string) string {
-	if a.profile.System == "" && c.Summary == "" && memText == "" {
+	if a.cfg.System == "" && a.profile.System == "" && c.Summary == "" && memText == "" {
 		return ""
 	}
-	sys := a.profile.System
+	sys := a.cfg.System
+	if a.profile.System != "" {
+		if strings.TrimSpace(sys) != "" {
+			sys += "\n\n"
+		}
+		sys += a.profile.System
+	}
 	if jh := a.journalHint(); jh != "" {
 		sys += "\n\n" + jh
 	}
@@ -261,7 +267,7 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 		if a.mem != nil {
 			memText = a.mem.Render(memory.BudgetFor(a.profile.ContextWindow))
 		}
-		if a.profile.System != "" || c.Summary != "" || memText != "" {
+		if a.cfg.System != "" || a.profile.System != "" || c.Summary != "" || memText != "" {
 			sys := a.buildSystem(c, memText)
 			pfx := make([]llm.Message, 0, 2)
 			pfx = append(pfx, llm.Message{Role: "system", Content: sys})
@@ -1010,24 +1016,8 @@ func (a *Agent) ContextSize(c *store.Conversation) (int, int) {
 	if a.mem != nil {
 		memText = a.mem.Render(memory.BudgetFor(a.profile.ContextWindow))
 	}
-	if a.profile.System != "" || c.Summary != "" || memText != "" {
-		sys := a.profile.System
-		if ct := a.clockText(c); ct != "" {
-			sys += "\n\n" + ct
-		}
-		if jh := a.journalHint(); jh != "" {
-			sys += "\n\n" + jh
-		}
-		if td := a.todoText(); td != "" {
-			sys += "\n\n" + td
-		}
-		if memText != "" {
-			if strings.TrimSpace(sys) != "" {
-				sys += "\n\n"
-			}
-			sys += memText
-		}
-		sys = a.guardSystem(sys)
+	if a.cfg.System != "" || a.profile.System != "" || c.Summary != "" || memText != "" {
+		sys := a.buildSystem(c, memText)
 		msgs = append([]llm.Message{{Role: "system", Content: sys}}, msgs...)
 	}
 	total := 0

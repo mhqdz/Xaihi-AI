@@ -84,5 +84,8 @@ func Load() Config {
 	if v := os.Getenv("XAIHI_WEB_DIR"); v != "" {
 		c.WebDir = v
 	}
+	// 全局 system prompt 独立于 profile：所有 profile 共用，运行时文件优先，
+	// 没有用户副本时使用编译进二进制的默认版本。
+	c.System = LoadSystemPrompt()
 	return c
 }

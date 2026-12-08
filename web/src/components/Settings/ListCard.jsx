@@ -47,6 +47,19 @@ export default function ListCard({ v, narrow, profiles, uiCfg, openConv, top }) 
 
         <div className="set-card">
           <div className="item static">
+            <span className="item-title">默认 system 提示词</span>
+          </div>
+          <div className="set-meta">所有 profile 共用；profile 自己的 system 会追加在后面。程序首次启动时使用内置版本，保存后写入 ~/.data/xaihi/system-prompt.md。</div>
+          <textarea className="ui-quips system-prompt-editor" aria-label="默认 system 提示词"
+            value={v.globalSystem || ''} onChange={e => v.setGlobalSystem(e.target.value)} />
+          <div className="item static">
+            <span className="set-meta">{(v.globalSystem || '').length} 字</span>
+            <button className="btn" disabled={!v.globalSystemDirty} onClick={v.saveGlobalSystem}>保存默认提示词</button>
+          </div>
+        </div>
+
+        <div className="set-card">
+          <div className="item static">
             <span className="item-title">自动归档</span>
             <button type="button" role="switch" aria-checked={!!v.settings.auto_archive_enabled}
               aria-label="自动归档"

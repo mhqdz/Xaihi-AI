@@ -30,15 +30,16 @@ type agentEntry struct {
 // 注意：profile.AutoCaps 只在这里（构造时）探测一次上游能力；之后上游改了
 // 窗口/输出上限，要等指纹变化或重启才会重新探测。
 func (s *Server) agentFor(prof config.Profile) *agent.Agent {
-	fp := profileFingerprint(s.cfg, prof)
 	s.agMu.Lock()
+	cfg := s.cfg
+	fp := profileFingerprint(cfg, prof)
 	if e, ok := s.agents[prof.Name]; ok && e.fingerprint == fp {
 		s.agMu.Unlock()
 		return e.ag
 	}
 	s.agMu.Unlock()
 
-	ag := agent.New(s.cfg, s.st, prof)
+	ag := agent.New(cfg, s.st, prof)
 
 	s.agMu.Lock()
 	if s.agents == nil {
@@ -69,8 +70,8 @@ func profileFingerprint(cfg config.Config, p config.Profile) string {
 	if key == "" {
 		key = cfg.APIKey
 	}
-	fmt.Fprintf(&b, "\x00base=%s\x00key=%s\x00model=%s\x00keep=%d\x00data=%s",
-		base, keyPrefix(key), cfg.Model, cfg.KeepMessages, cfg.DataDir)
+	fmt.Fprintf(&b, "\x00base=%s\x00key=%s\x00model=%s\x00keep=%d\x00data=%s\x00system=%s",
+		base, keyPrefix(key), cfg.Model, cfg.KeepMessages, cfg.DataDir, fileHashText(cfg.System))
 	// 人格正文（会拼进系统提示）与人格能力文件（决定 memory/wiki 是否启用）
 	if p.Persona != "" {
 		fmt.Fprintf(&b, "\x00persona=%s\x00caps=%s",
@@ -96,5 +97,10 @@ func fileHash(path string) string {
 		return "-"
 	}
 	sum := sha256.Sum256(b)
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+func fileHashText(text string) string {
+	sum := sha256.Sum256([]byte(text))
 	return fmt.Sprintf("%x", sum[:8])
 }

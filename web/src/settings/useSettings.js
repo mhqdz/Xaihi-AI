@@ -138,6 +138,8 @@ export function useSettings({ refresh }) {
   const [pendingNewPlugin, setPendingNewPlugin] = useState(false)
   const [settings, setSettings] = useState(BLANK_SETTINGS)
   const [setSnap, setSetSnap] = useState(() => JSON.stringify(BLANK_SETTINGS))
+  const [globalSystem, setGlobalSystem] = useState('')
+  const [globalSystemOriginal, setGlobalSystemOriginal] = useState('')
   const [tasks, setTasks] = useState([])
   const [recipes, setRecipes] = useState([])
   const [taskActive, setTaskActive] = useState(0)
@@ -170,8 +172,15 @@ export function useSettings({ refresh }) {
     const s = await api('/api/settings').catch(() => BLANK_SETTINGS)
     setSettings(s); setSetSnap(JSON.stringify(s))
   }
+  const loadGlobalSystem = async () => {
+    const r = await api('/api/system-prompt').catch(() => null)
+    if (r && typeof r.text === 'string') {
+      setGlobalSystem(r.text)
+      setGlobalSystemOriginal(r.text)
+    }
+  }
   // 工具/配置重新拉一遍（改完插件、工具说明后）
-  const reload = async () => { await Promise.all([loadTools(), loadSettings(), loadEndpoints(), loadPersonas()]) }
+  const reload = async () => { await Promise.all([loadTools(), loadSettings(), loadGlobalSystem(), loadEndpoints(), loadPersonas()]) }
 
   // 新建接口时"填完就检验"。
   //
@@ -248,6 +257,7 @@ export function useSettings({ refresh }) {
     ? ((editField ? (editP?.[editField] || '') : (toolEdit?.description || '')) !== (editOriginal || ''))
     : false
   const settingsDirty = JSON.stringify(settings) !== setSnap
+  const globalSystemDirty = globalSystem !== globalSystemOriginal
   // 接口层的脏标记，和配置层同一把尺子：快照比对，
   // 只认用户能改的字段（_new 这类元数据不算）。
   const editEDirty = !!editE && snapOf(editE) !== editESnap
@@ -433,6 +443,16 @@ export function useSettings({ refresh }) {
     if (toolForm) setToolSnapShot(toolForm)
     setSheet(null); setCommitting(false)
     await reload(); await refresh()
+  }
+
+  const saveGlobalSystem = async () => {
+    const r = await fetch('/api/system-prompt', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: globalSystem }),
+    }).then(x => x.json()).catch(() => ({ error: '请求没发出去' }))
+    if (r.error) { alert(r.error); return }
+    const text = typeof r.text === 'string' ? r.text : globalSystem
+    setGlobalSystem(text); setGlobalSystemOriginal(text)
   }
 
   // 保存：不直接发请求，先把攒着的改动摊成清单给人过一眼，确认后统一提交
@@ -668,6 +688,7 @@ export function useSettings({ refresh }) {
     personaEdit, setPersonaEdit, personaBusy, openPersonaEditor, closePersonaEditor, savePersona, personaDirty,
     toolList, toolIssues, personas, toolForm, setToolForm, toolFormDirty, toolEdit, setToolEdit,
     settings, setSettings, tasks, recipes, taskActive, taskDetail, setTaskDetail,
+    globalSystem, setGlobalSystem, globalSystemDirty, saveGlobalSystem,
     shotInfo,
     formDirty, editorDirty, settingsDirty, anyDirty, nudge,
     drafts, draftsDirty, sheet, setSheet, committing, commitSheet, discardAll, pendingChanges,

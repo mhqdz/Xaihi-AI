@@ -27,6 +27,18 @@ func TestSystemPromptHasNoClock(t *testing.T) {
 }
 
 // 时间走尾部注入：首次给，10 分钟内不再给，且不写进会话历史。
+func TestGlobalSystemPromptComposesBeforeProfile(t *testing.T) {
+	a := &Agent{cfg: config.Config{System: "全局规则"}}
+	a.profile.System = "profile 规则"
+	got := a.buildSystem(&store.Conversation{ID: "global-system"}, "")
+	if !strings.Contains(got, "全局规则") || !strings.Contains(got, "profile 规则") {
+		t.Fatalf("全局与 profile system 都应进入提示：%q", got)
+	}
+	if strings.Index(got, "全局规则") > strings.Index(got, "profile 规则") {
+		t.Fatalf("全局 system 应在 profile system 之前：%q", got)
+	}
+}
+
 func TestInjectClockThrottle(t *testing.T) {
 	a := &Agent{cfg: config.Default()}
 	c := &store.Conversation{ID: "conv-clock-test"}
