@@ -16,6 +16,9 @@
 
 **开工顺序**：先读 [PLAN.md](PLAN.md) 的「当前待办」，再按需查 API/DESIGN。
 
+**前端行为验证**：`scripts/ui-test/check_conv_isolation.py`（geckodriver + headless Firefox，
+覆盖跨会话不串台、生成中新建会话、只贴图能发）。
+
 ## 记录（历史，不再更新）
 
 | 内容 | 位置 | 说明 |
