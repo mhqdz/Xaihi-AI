@@ -12,6 +12,7 @@
 | P1 | 修 [FIXLIST-2026-12-09](FIXLIST-2026-12-09.md) 的 F-1～F-3：中断按钮不可见 / 标尺错位 / 粘贴图片无落盘路径（三条均已定位到根因） | F-1 生成中能看到中断按钮；F-2 生成中 `cur` 唯一且尾格不错判；F-3 附件落盘、能被 bash 处理 | 无 |
 | P2 | **后台任务面板（给人看，不是给 agent 看）**：前端一屏看清"后台在跑什么"。数据直接来自 systemd，不做进程内登记：`systemctl --user list-units 'xaihi-*' --output=json` 取列表，逐单元 `show` 取 `ActiveState/SubState/Result/ExecMainPID/ActiveEnterTimestamp`，`journalctl --user -u <unit> -n 20 -o cat` 取尾行输出。面板显示名称、运行中/失败/已结束、已跑多久、最后一行输出；可点开完整日志，可 `systemctl --user stop` | 起 `systemd-run --user --unit=xaihi-probe bash -c '…每秒打一行…'` 后：面板 3 秒内出现该任务，显示"运行中 + 已跑 N 秒 + 最后一行输出"，2–5 秒刷新一次；任务结束显示 Result 与耗时；点"停止"单元变 inactive；xaihi 自己重启后列表仍在（数据源是 systemd，不是进程内存） | 先统一命名约定：hook 工具说明与 system prompt 里的 `systemd-run --unit=<任务名>` 改成 `--unit=xaihi-<名字>`，否则面板认不出哪些单元是自己的 |
 | P2 | **hook 每日配额 10 次不够用，需要重新规划**（用户 2026-12-09 提出，**方案未定，先别动手**） | 方案定稿后再写：至少满足"每小时唤醒看一次进度"（24 次/天）这类真实用法，同时保留防失控能力 | 见 §二「hook 配额」一节的事实与候选方向 |
+| P2 | **vision 现在全走 CPU，应尽可能改走 A770**（用户 2026-12-09 提出） | 看一张 1920×558 的图，`strata-vision` 进程出现在 Intel GPU 上（SYCL 版），xaihi 侧 TTFT 不劣化；CPU 占用从 28 线程降下来 | 需要 oneAPI（icx/icpx）——**本机未安装**；见 [报告](REPORT-2026-12-09-llm-local.md) |
 | P2 | 插件健康检查：`/api/tools` 返回 `last_error` / 上次耗时；连续失败在工具卡上提示 | 调用失败后接口能看到错误与耗时，前端有提示 | 无 |
 | P3 | 插件批量导入：从目录扫描脚本生成清单；参数 schema 可从 `--describe` 推导 | 一条命令导入多个脚本，清单可编辑 | 无 |
 | P3 | MCP 客户端评估：先评估协议适配工作量（初始化握手、分页、取消通知、图片 mimeType、同名冲突），再决定是否立项 | 一份评估结论 + 立项/不立项的决定 | F-13（插件进程生命周期）已完成 |
