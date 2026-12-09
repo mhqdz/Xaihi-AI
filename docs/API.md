@@ -158,7 +158,7 @@ profile 里与上下文/生成相关的字段：
 | `system` | — | 系统提示（唯一来源，前端可编辑） |
 | `tools` | `[]` | 该模型可用的工具名；**空列表 = 无工具**，运行时还会复核分组约束 |
 | `keep_messages` | 16 | 压缩时至少保留的最近消息条数 |
-| `max_prompt_tokens` | 105000 | 输入 token 上限（内部按 ×1.8 换算字符） |
+| `max_prompt_tokens` | 105000 | 输入 token 上限（字符↔token 用会话实测比例，见下） |
 | `context_window` | 0（自动） | 模型窗口；0 = 读上游 `meta.n_ctx` |
 | `compact_pct` | 80 | 达到上限的百分之几触发摘要/裁剪 |
 | `max_tokens_out` | 8192 | 单轮输出上限（含思考），防止跑飞 |
@@ -504,11 +504,14 @@ stdin 同时给一份 `{"tool":"…","args":{…}}`；stdout 为纯文本，或 
 
 ```json
 {"chars":89677,"max":189000,"est_tokens":49820,"limit_tokens":105000,"window":131072,
- "chars_per_token":1.8,"compact_pct":80,"compact_at":84000,"raw":92497,
+ "chars_per_token":2.31,"compact_pct":80,"compact_at":84000,"raw":92497,
  "messages":43,"summary":false,"pct":47.4}
 ```
 
-- 单位：接口对外用 **token**（配置也是 token）；内部实际裁剪按**字符(rune)**，`chars ÷ 1.8 ≈ tokens`
+- 单位：接口对外用 **token**（配置也是 token）；内部裁剪按**字符(rune)**，`chars ÷ chars_per_token ≈ tokens`。
+  `chars_per_token` 是**本会话实测值**（上一轮上游返回的 `usage.prompt_tokens` 折算，存在会话上），
+  没测过时回退 2.0。以前这里写死 1.8、裁剪那边写死 4，同一条消息两个数：
+  界面报 17% 时真实已经 28%，压缩阈值则被算到窗口之外，永远不触发（2026-12-09 修）。
 - `limit_tokens`：该 profile 的输入上限（`max_prompt_tokens`，默认 105000）
 - `window`：模型窗口，优先 `profiles.json.context_window`，否则读上游 `GET /v1/models`（10 分钟缓存）：
   本地引擎看 `meta.n_ctx`，云端兼容接口看顶层 `context_window` / `context_length`；都没有才兜底 131072

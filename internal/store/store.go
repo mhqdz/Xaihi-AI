@@ -54,6 +54,11 @@ type Conversation struct {
 	// Profile：当前生成配置；Persona：创建时固化的记忆/wiki 归属，二者不能混用。
 	Profile string `json:"profile,omitempty"`
 	Persona string `json:"persona,omitempty"`
+
+	// CharsPerToken：本会话实测的"字符 / token"比例（上游 usage.prompt_tokens 折算）。
+	// 0 = 还没测过。中文和代码差了 2~3 倍，写死一个常数要么提前砍一半历史、
+	// 要么把窗口算大导致压缩永不触发（2026-12-09 实测：中文会话真实 2.31，代码里写的 4）。
+	CharsPerToken float64 `json:"chars_per_token,omitempty"`
 }
 
 type Store interface {

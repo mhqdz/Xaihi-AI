@@ -144,20 +144,22 @@ func (s *Server) Handler() http.Handler {
 		for _, m := range c.Messages {
 			raw += len([]rune(m.Content)) + len([]rune(m.Reasoning))
 		}
-		pct := 0.0
-		if max > 0 {
-			pct = float64(chars) / float64(max) * 100
-		}
 		compactPct := ag.CompactPct()
-		// 窗口与上限都以 token 表示；chars→tokens 用同一换算（1.8）
 		win := ag.ContextWindow()
-		estTokens := int(float64(chars) / 1.8)
 		limitTokens := ag.MaxTokens()
+		// 进度按**实测**的字符/token 折算（会话上存着上一轮上游返回的比例）。
+		// 以前这里写死 1.8、裁剪那边写死 4，同一条消息两个数，界面报 17% 时真实已经 28%。
+		ratio := ag.RatioOf(c)
+		estTokens := int(float64(chars) / ratio)
+		pct := 0.0
+		if limitTokens > 0 {
+			pct = float64(estTokens) / float64(limitTokens) * 100
+		}
 		compactAt := limitTokens * compactPct / 100
 		writeJSON(w, 200, map[string]any{"chars": chars, "max": max, "pct": pct, "raw": raw,
 			"compact_pct": compactPct, "compact_at": compactAt,
 			"est_tokens": estTokens, "window": win,
-			"limit_tokens": limitTokens, "chars_per_token": 1.8,
+			"limit_tokens": limitTokens, "chars_per_token": ratio,
 			"messages": len(c.Messages), "summary": c.Summary != ""})
 	})
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -1054,17 +1056,22 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 结束时的上下文画像：便于事后判断"是不是快到上限/有没有压缩"
-	chars, maxChars := ag.ContextSize(c)
+	chars, _ := ag.ContextSize(c)
+	// 百分比按实测比例折算成 token 报，和界面/压缩阈值同一口径（以前是纯字符比，
+	// 日志里看着 17%，实际已经 28%，排查时会被误导）。
+	ratio := ag.RatioOf(c)
+	estTokens := int(float64(chars) / ratio)
+	limitTokens := ag.MaxTokens()
 	pct := 0.0
-	if maxChars > 0 {
-		pct = float64(chars) * 100 / float64(maxChars)
+	if limitTokens > 0 {
+		pct = float64(estTokens) * 100 / float64(limitTokens)
 	}
 	raw := 0
 	for _, m := range c.Messages {
 		raw += len([]rune(m.Content)) + len([]rune(m.Reasoning))
 	}
-	logx.Info("chat.done conv=%s secs=%.1f ctx=%d/%d(%.0f%%) raw=%d msgs=%d summary=%v",
-		c.ID, time.Since(start).Seconds(), chars, maxChars, pct, raw, len(c.Messages), c.Summary != "")
+	logx.Info("chat.done conv=%s secs=%.1f ctx=%d tok/%d tok(%.0f%%) chars=%d raw=%d msgs=%d summary=%v",
+		c.ID, time.Since(start).Seconds(), estTokens, limitTokens, pct, chars, raw, len(c.Messages), c.Summary != "")
 	send("done", map[string]any{"conv_id": c.ID, "secs": time.Since(start).Seconds()})
 }
 

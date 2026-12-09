@@ -71,7 +71,7 @@ initialize → tools/list → tools/call
 ## 5. 上下文：token 口径，字符换算
 
 ```
-配置与展示用 token；内部裁剪用字符（1 token ≈ 1.8 字符，中英混合经验值）
+配置与展示用 token；内部裁剪用字符，字符↔token 用**会话实测比例**（上游 usage.prompt_tokens 折算，回退 2.0）。写死常数会让中文会话低估 2 倍以上，压缩阈值落到窗口之外（2026-12-09 修）
 ```
 ```
 两个阈值是同一个数：compact_pct（默认 80%）

@@ -41,6 +41,8 @@ func NewSQLite(dir string) (*SQLiteStore, error) {
 	_, _ = db.Exec(`ALTER TABLE conversations ADD COLUMN profile TEXT NOT NULL DEFAULT ''`)
 	// 会话创建时固化人格归属；dreaming 按它过滤 transcripts。
 	_, _ = db.Exec(`ALTER TABLE conversations ADD COLUMN persona TEXT NOT NULL DEFAULT ''`)
+	// 本会话实测的"字符/token"比例（上游 usage 折算；0 = 还没测过）
+	_, _ = db.Exec(`ALTER TABLE conversations ADD COLUMN chars_per_token REAL NOT NULL DEFAULT 0`)
 	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS conversations(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS conversations(
   profile TEXT NOT NULL DEFAULT '',
   persona TEXT NOT NULL DEFAULT '',
   kv_seq TEXT NOT NULL DEFAULT '', 
+  chars_per_token REAL NOT NULL DEFAULT 0,
   archived INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL);
@@ -93,9 +96,9 @@ func (s *SQLiteStore) Get(id string) (*Conversation, error) {
 	var c Conversation
 	var kvDummy, kvSeqDummy, sat, cat, uat string
 	var kind string
-	err := s.db.QueryRow(`SELECT id,title,summary,summary_upto,summary_model,COALESCE(summary_at,''),kv,kv_seq,created_at,updated_at,parent_id,kind,profile,persona
+	err := s.db.QueryRow(`SELECT id,title,summary,summary_upto,summary_model,COALESCE(summary_at,''),kv,kv_seq,created_at,updated_at,parent_id,kind,profile,persona,chars_per_token
 		FROM conversations WHERE id=? AND archived=0`, n).
-		Scan(&n, &c.Title, &c.Summary, &c.SummaryUpto, &c.SummaryModel, &sat, &kvDummy, &kvSeqDummy, &cat, &uat, &c.ParentID, &kind, &c.Profile, &c.Persona)
+		Scan(&n, &c.Title, &c.Summary, &c.SummaryUpto, &c.SummaryModel, &sat, &kvDummy, &kvSeqDummy, &cat, &uat, &c.ParentID, &kind, &c.Profile, &c.Persona, &c.CharsPerToken)
 	c.Kind = kind
 	c.CreatedAt, _ = time.Parse(time.RFC3339Nano, cat)
 	c.UpdatedAt, _ = time.Parse(time.RFC3339Nano, uat)
@@ -213,16 +216,16 @@ func (s *SQLiteStore) Save(c *Conversation) error {
 	}
 	kv, _ := json.Marshal(c.KV)
 	if c.ID == "" {
-		res, err := tx.Exec(`INSERT INTO conversations(title,summary,summary_upto,summary_model,summary_at,kv,kv_seq,created_at,updated_at,parent_id,kind,profile,persona)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, c.Title, c.Summary, c.SummaryUpto, c.SummaryModel, sat, string(kv), "", nStr, nStr, c.ParentID, c.Kind, c.Profile, c.Persona)
+		res, err := tx.Exec(`INSERT INTO conversations(title,summary,summary_upto,summary_model,summary_at,kv,kv_seq,created_at,updated_at,parent_id,kind,profile,persona,chars_per_token)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, c.Title, c.Summary, c.SummaryUpto, c.SummaryModel, sat, string(kv), "", nStr, nStr, c.ParentID, c.Kind, c.Profile, c.Persona, c.CharsPerToken)
 		if err != nil {
 			return err
 		}
 		id, _ := res.LastInsertId()
 		c.ID = fmt.Sprint(id)
 	} else {
-		if _, err := tx.Exec(`UPDATE conversations SET title=?,summary=?,summary_upto=?,summary_model=?,summary_at=?,kv=?,kv_seq='',updated_at=?,parent_id=?,kind=?,profile=?,persona=? WHERE id=?`,
-			c.Title, c.Summary, c.SummaryUpto, c.SummaryModel, sat, string(kv), nStr, c.ParentID, c.Kind, c.Profile, c.Persona, c.ID); err != nil {
+		if _, err := tx.Exec(`UPDATE conversations SET title=?,summary=?,summary_upto=?,summary_model=?,summary_at=?,kv=?,kv_seq='',updated_at=?,parent_id=?,kind=?,profile=?,persona=?,chars_per_token=? WHERE id=?`,
+			c.Title, c.Summary, c.SummaryUpto, c.SummaryModel, sat, string(kv), nStr, c.ParentID, c.Kind, c.Profile, c.Persona, c.CharsPerToken, c.ID); err != nil {
 			return err
 		}
 	}
