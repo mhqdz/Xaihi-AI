@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"xaihi/internal/logx"
 
 	_ "modernc.org/sqlite"
@@ -228,6 +229,15 @@ func (s *SQLiteStore) Save(c *Conversation) error {
 	// 只追加新消息（按 Seq 是否存在判断，绝不改历史 ✓）
 	for i := range c.Messages {
 		m := &c.Messages[i]
+		// 入库前校验：内容必须是合法 UTF-8。
+		// 非法字节（例如工具输出按字节截断把汉字劈开）写进库以后，
+		// 同一段话在"内存里"和"重新加载后"的字节会不一致，
+		// 模型侧的提示词前缀缓存会因此每轮全部作废 —— 那种 bug 极难从现象回溯。
+		// 这里只报错不修复：修复要回到产生数据的地方（工具/插件）去做。
+		if m.Seq == 0 && !utf8.ValidString(m.Content) {
+			logx.Error("消息内容不是合法 UTF-8 conv=%s role=%s bytes=%d —— 工具/插件输出被按字节截断？",
+				c.ID, m.Role, len(m.Content))
+		}
 		if m.Seq != 0 {
 			continue
 		}
