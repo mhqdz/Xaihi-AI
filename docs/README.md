@@ -12,6 +12,7 @@
 | **计划与待办**：当前待办（带验收与依赖）+ 历史决策记录 | [PLAN.md](PLAN.md) |
 | **全局 system prompt**：内置模板在 `internal/config/default-system-prompt.md`，运行时副本在 `~/.data/xaihi/system-prompt.md` | 代码 / 本机文件 |
 | **缺陷登记**：P0/P1/P2 历史审计 + 待修（U-1/U-2）+ 已修（U-3/U-4） | [AUDIT.md](AUDIT.md) |
+| **待修清单（2026-12-09）**：中断按钮不可见 / 标尺错位 / 粘贴图片无落盘路径（均已定位，F-1～F-3） | [FIXLIST-2026-12-09.md](FIXLIST-2026-12-09.md) |
 | 交接与唤醒功能：配方 / 子会话 / outbox / 失败矩阵 | [HANDOFF.md](HANDOFF.md) |
 | 踩坑记录：现象 → 原因 → 修法 | [REPAIR.md](REPAIR.md) |
 
