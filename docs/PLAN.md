@@ -10,7 +10,7 @@
 | 优先级 | 事项 | 验收 | 依赖 |
 |---|---|---|---|
 | P1 | 修 [FIXLIST-2026-12-09](FIXLIST-2026-12-09.md) 的 F-1～F-3：中断按钮不可见 / 标尺错位 / 粘贴图片无落盘路径（三条均已定位到根因） | F-1 生成中能看到中断按钮；F-2 生成中 `cur` 唯一且尾格不错判；F-3 附件落盘、能被 bash 处理 | 无 |
-| P2 | **后台进程可监控**：长命令（bash 超时会被整组杀掉）改由后台 job 跑，进程级登记 `id/命令/启动时间/退出码/输出尾部`；工具侧给 `job`（action=list/output/kill）；前端能看到运行中任务、已跑时长、最后一行输出，并能点开看完整输出、结束/杀掉 | 起一个 `sleep 120` 的后台任务后：`job(action="list")` 能看到它；前端面板显示"运行中 + 已跑 N 秒 + 最后一行输出"且持续刷新；`job(action="output")` 能取到增量输出；`job(action="kill")` 后进程真的消失、状态变 killed；任务结束后面板显示退出码并保留输出 | 无（与 F-1/F-2 同属前端，但互不阻塞） |
+| P2 | **后台任务面板（给人看，不是给 agent 看）**：前端一屏看清"后台在跑什么"。数据直接来自 systemd，不做进程内登记：`systemctl --user list-units 'xaihi-*' --output=json` 取列表，逐单元 `show` 取 `ActiveState/SubState/Result/ExecMainPID/ActiveEnterTimestamp`，`journalctl --user -u <unit> -n 20 -o cat` 取尾行输出。面板显示名称、运行中/失败/已结束、已跑多久、最后一行输出；可点开完整日志，可 `systemctl --user stop` | 起 `systemd-run --user --unit=xaihi-probe bash -c '…每秒打一行…'` 后：面板 3 秒内出现该任务，显示"运行中 + 已跑 N 秒 + 最后一行输出"，2–5 秒刷新一次；任务结束显示 Result 与耗时；点"停止"单元变 inactive；xaihi 自己重启后列表仍在（数据源是 systemd，不是进程内存） | 先统一命名约定：hook 工具说明与 system prompt 里的 `systemd-run --unit=<任务名>` 改成 `--unit=xaihi-<名字>`，否则面板认不出哪些单元是自己的 |
 | P2 | 插件健康检查：`/api/tools` 返回 `last_error` / 上次耗时；连续失败在工具卡上提示 | 调用失败后接口能看到错误与耗时，前端有提示 | 无 |
 | P3 | 插件批量导入：从目录扫描脚本生成清单；参数 schema 可从 `--describe` 推导 | 一条命令导入多个脚本，清单可编辑 | 无 |
 | P3 | MCP 客户端评估：先评估协议适配工作量（初始化握手、分页、取消通知、图片 mimeType、同名冲突），再决定是否立项 | 一份评估结论 + 立项/不立项的决定 | F-13（插件进程生命周期）已完成 |
@@ -21,13 +21,20 @@
 - **主循环 Hooks（PreRequest / PreStep / PostTool）**：候选设计，见 §3.3。
   等真有第三个注入需求再做，避免提前抽象。
 - **插件级权限隔离**：两个布尔值构不成安全边界，需要 OS 沙箱，单独立项。
-- **后台进程监控的实现取舍**（做 §一 P2 那条时先定）：
-  - 登记在**进程内**（`sync.Map` + 环形输出缓冲），进程重启即丢 —— 长任务应交给
-    `systemd-run`，那种情况用 `systemctl --user status` 看，不进这套面板；
-  - 与 `spawn_task` 区分：`spawn_task` 是**换模型跑子会话**，这里管的是**本机进程**；
-  - 与 hook 区分：hook 是"跑完回来叫我一次"，监控面板是"随时能看现在到哪了"，
-    两者不互相替代（跑完仍然值得 trigger 一次，避免一直盯着）；
-  - 不做：跨机器、跨进程重启的持久化、日志落盘轮转（要落盘就让脚本自己重定向）。
+- **后台任务面板的实现取舍**（做 §一 P2 那条时先定）：
+  - **数据源用 systemd，不做进程内登记**：`systemd-run` 起的瞬态单元本来就有
+    状态、开始时间、Result 和 journald 日志，进程内再存一份只会和真相不一致，
+    而且 xaihi 一重启就全丢；
+  - **只做人看的视图**：用户要的是"我自己能看到后台在跑什么"，所以不加
+    `job` 这类给模型用的工具 —— 模型要看，用 bash 跑 `systemctl --user status` 就行；
+  - 本机已验证（systemd 262）：`list-units 'xaihi-*' --output=json`、`show -p
+    ActiveState,SubState,Result,ExecMainPID,ActiveEnterTimestamp`、`journalctl
+    --user -u <unit> -n 20 -o cat`、`systemctl --user stop` 都可用；
+  - 命名约定是这套方案的前提：单元名必须以 `xaihi-` 开头，否则分不清哪些是
+    自己的。现有 `xaihi-weekly-report.timer` 已经是这个风格；
+  - 与 hook 分工：面板是"随时看现在到哪了"，hook 是"跑完回来叫一次"，
+    两者不互相替代（跑完仍值得 trigger 一次，避免一直盯屏幕）；
+  - 不做：跨机器、跨进程重启的持久化、日志落盘轮转（要落盘让脚本自己重定向）。
 - **后置**（用户要求）：消息重试、会话重命名、工具说明压缩、surface/clock 缓存淘汰（LRU/TTL）。
 - **明确不做**：session 事件溯源（把消息当事件重建请求）。单用户单进程，
   DB 存消息够用，改成事件模型收益不抵风险。
