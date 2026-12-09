@@ -148,3 +148,55 @@ func TestSummarizeSkipsWhenLittleNew(t *testing.T) {
 		t.Fatalf("没摘要就不该推进 SummaryUpto：%d → %d", upto, c.SummaryUpto)
 	}
 }
+
+// 已被摘要覆盖的历史不再发送：那段的替身就是摘要本身。
+// 曾经这里把摘要当"额外一条消息"插进去、历史照发，结果是摘要白花钱、
+// 每轮前缀被撑大、跨回合必然重新 prefill（conv 1500 实测多发了 8 万 token）。
+func TestSurfaceSkipsSummarizedHistory(t *testing.T) {
+	st, err := store.NewSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &store.Conversation{Title: "s"}
+	for i := 0; i < 6; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		c.Messages = append(c.Messages, store.Message{Role: role, Content: fmt.Sprintf("MSG-%d", i+1)})
+	}
+	if err := st.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	// 前 4 条已被摘要覆盖
+	c.Summary = "旧内容摘要"
+	c.SummaryUpto = c.Messages[3].Seq
+	if err := st.Save(c); err != nil {
+		t.Fatal(err)
+	}
+
+	prof := config.Profile{Name: "p", MaxPromptTokens: 100000, CompactPct: 80, KeepMessages: 2}
+	a := New(config.Config{KeepMessages: 2}, st, prof)
+
+	surfaceMu.Lock()
+	surfaceCacheMap = map[string]*surfaceCache{}
+	surfaceMu.Unlock()
+
+	msgs, _ := a.buildSurface(c, nil, 2)
+	seen := map[string]bool{}
+	for _, m := range msgs {
+		if s, ok := m.Content.(string); ok {
+			seen[s] = true
+		}
+	}
+	for i := 1; i <= 4; i++ {
+		if seen[fmt.Sprintf("MSG-%d", i)] {
+			t.Fatalf("MSG-%d 已被摘要覆盖，不该再发", i)
+		}
+	}
+	for i := 5; i <= 6; i++ {
+		if !seen[fmt.Sprintf("MSG-%d", i)] {
+			t.Fatalf("MSG-%d 在摘要之后，必须发送", i)
+		}
+	}
+}

@@ -654,10 +654,30 @@ var (
 	surfaceCacheMap = map[string]*surfaceCache{}
 )
 
+// liveMessages：还需要发给模型的消息，跳过已被摘要覆盖的前缀。
+// 摘要就是那一段的替身；被覆盖的消息再发一遍既浪费 token，又会把前缀撑大。
+func liveMessages(c *store.Conversation) []store.Message {
+	if c == nil || c.SummaryUpto <= 0 {
+		return c.Messages
+	}
+	n := 0
+	for n < len(c.Messages) && c.Messages[n].Seq <= c.SummaryUpto {
+		n++
+	}
+	return c.Messages[n:]
+}
+
 // buildSurface：返回本轮要发给模型的消息（不含 system），尽量复用缓存。
 func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, keep int) ([]llm.Message, bool) {
 	budget := a.compactAt(c)
 	echo := a.llm.ReasoningField()
+
+	// 已被摘要覆盖的历史不再发送：那段的替身就是摘要本身。
+	// 以前只把摘要当额外一条消息插进去、历史照发，结果是
+	//   1) 摘要花了一次真金白银的调用，token 一点没省；
+	//   2) 每轮把前缀撑大，跨回合必然重新 prefill（conv 1500 实测多发了 8 万 token）。
+	// SummaryUpto 是"摘要覆盖到第几条"，cut 对齐在 user 上，所以切完仍从 user 开始。
+	body := liveMessages(c)
 
 	surfaceMu.Lock()
 	cache := surfaceCacheMap[c.ID]
@@ -667,7 +687,7 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 	start := 0
 	if cache != nil && cache.budget == budget && cache.reasoningField == echo &&
 		cache.profile == a.profile.Name && cache.summaryUpto == c.SummaryUpto && len(cache.msgs) > 0 {
-		for i, m := range c.Messages {
+		for i, m := range body {
 			if m.Seq > cache.lastSeq {
 				start = i
 				break
@@ -675,14 +695,14 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 			start = i + 1
 		}
 		// 只追加才能复用：上一条正好是缓存记的那条，说明历史没被改写
-		if start > 0 && c.Messages[start-1].Seq == cache.lastSeq {
+		if start > 0 && body[start-1].Seq == cache.lastSeq {
 			prev = cache.msgs
 		} else {
 			start = 0
 		}
 	}
 
-	fresh, _ := toWire(c.Messages[start:], reg, echo)
+	fresh, _ := toWire(body[start:], reg, echo)
 	all := make([]llm.Message, 0, len(prev)+len(fresh))
 	all = append(all, prev...)
 	all = append(all, fresh...)
@@ -842,6 +862,9 @@ func (a *Agent) summarizePlan(c *store.Conversation, keep int) (start, cut, newC
 func (a *Agent) willSummarize(c *store.Conversation) bool {
 	total := 0
 	for _, m := range c.Messages {
+		if m.Seq <= c.SummaryUpto {
+			continue // 这段已经进了摘要，不再占上下文
+		}
 		total += wireLen(m.Content)
 	}
 	if total < a.compactAt(c) {
@@ -1030,7 +1053,7 @@ func (a *Agent) ContextSize(c *store.Conversation) (int, int) {
 	if keep <= 0 {
 		keep = a.cfg.KeepMessages
 	}
-	msgs, _ := toWire(c.Messages, reg, a.llm.ReasoningField())
+	msgs, _ := toWire(liveMessages(c), reg, a.llm.ReasoningField())
 	msgs = stripAllButLastImage(msgs) // 与实际发送视图一致：只留最后一张图
 	msgs = compact(msgs, keep, a.compactAt(c))
 	memText := ""
