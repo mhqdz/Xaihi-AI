@@ -77,6 +77,9 @@ initialize → tools/list → tools/call
 两个阈值是同一个数：compact_pct（默认 80%）
   · 触发前：maybeSummarize 生成摘要（模型写，保留 keep_messages 条最近消息）
   · 触发后：compact 才裁剪（切点只要求"不落在 tool 消息上"，避免拆散 tool_call/结果）
+  · 摘要覆盖过的历史不再发送（2026-12-10 修）：liveMessages 跳过 Seq <= SummaryUpto，
+    摘要就是那一段的替身。此前只把摘要当额外一条消息插进去、历史照发，结果是
+    摘要白花钱、每轮多背 8 万 token、跨回合必然重新 prefill。
 全局上限已移除：每个 profile 自己写 max_prompt_tokens / context_window / compact_pct
 窗口优先读上游 /v1/models 的 meta.n_ctx，兜底 131072
 ```
