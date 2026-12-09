@@ -187,3 +187,59 @@ xaihi 的前缀已经是稳定的：
 1. **先调 Strata 的检查点**（改启动参数 + 重启）—— 影响所有客户端，收益最大，不动代码；
 2. **再给 vision 编 SYCL 版**（要先装 oneAPI）—— 属于"把 A770 用起来"，不解决 TTFT；
 3. 两件事都做完后，用同一张图和同一个长会话复测，对比本报告的基线。
+
+---
+
+## 四、已调整（2026-12-09 晚，已生效）
+
+### 改了什么
+
+`~/Workspace/Strata/strata-qwen4.json` 的 `args` 末尾追加三个参数
+（原文件备份为 `strata-qwen4.json.bak-20261209-ttft`）：
+
+```
+--prompt-cache-tail         在 prompt 末尾再打一个检查点
+--prompt-cache-every 2048   检查点间隔 16384 → 2048
+--prompt-cache-spread       检查点向会话末尾密集分布，而不是只留最近用过的
+```
+
+然后 `systemctl --user restart strata-qwen4.service`（约 50 秒就绪）。
+
+### 效果（同一台机器，直连 8082）
+
+| 上下文 | 调整前 TTFT | 调整后 TTFT（第 2 轮起） |
+|---|---|---|
+| 8.8K | 4.72 s | **0.77 s** |
+| 12K | ~6 s | **2.37 s** |
+| 22K | 11.1 s | **2.35 s** |
+| 30K | ~15 s | **2.35 s** |
+| 55K | 28.3 s（实测冷启动） | **2.52 s** |
+
+关键变化：**后续轮次的 TTFT 不再随上下文增长**，稳定在 2–2.5 秒
+（约等于 1–2 个 `--prefill 4096` 的块），而冷启动仍然是全量 prefill（12K 6.4s、30K 15.5s、55K 28s）。
+
+### A/B：间隔取多少
+
+在 22K 上下文上分别用 8192 / 4096 / 2048 重启实测冷启动：
+
+```
+every=8192  冷启动 11.24s
+every=4096  冷启动 11.34s
+every=2048  冷启动 11.41s
+```
+
+冷启动几乎不受影响（+0.2s），而追加轮次在 2048 时最快，所以取 2048。
+检查点内存按 `--prompt-cache 6`（默认）× 约 118 MB ≈ 700 MB 量级，可接受。
+
+### 回滚
+
+```bash
+cd ~/Workspace/Strata
+cp strata-qwen4.json.bak-20261209-ttft strata-qwen4.json
+systemctl --user restart strata-qwen4.service
+```
+
+### 还没做的
+
+- `--conversation-cache-slots` 仍是默认 4：多个会话来回切时，被逐出的会话下次是冷启动。
+- vision 仍在 CPU（见第一节），需要 oneAPI 才能编 SYCL 版。
