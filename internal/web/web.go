@@ -141,16 +141,18 @@ func (s *Server) Handler() http.Handler {
 		}
 		// 一次量完：压力分项 + 预算，与摘要触发、裁剪、兜底闸同一个函数（agent.Measure）。
 		p, bd := ag.Measure(c)
-		raw := 0 // 未压缩时的字符数（给人看真实体量）
+		// 全部历史的字符数（含已被摘要覆盖的部分），只给人看体量；
+		// 判定用的是 pressure.total，不要拿这个数字做任何比较。
+		chars := 0
 		for _, m := range c.Messages {
-			raw += len([]rune(m.Content)) + len([]rune(m.Reasoning))
+			chars += len([]rune(m.Content)) + len([]rune(m.Reasoning))
 		}
 		pct := 0.0
 		if bd.Input > 0 {
 			pct = float64(p.Total) / float64(bd.Input) * 100
 		}
 		writeJSON(w, 200, map[string]any{
-			"chars": raw, "pct": pct, "raw": raw,
+			"chars": chars, "pct": pct,
 			"compact_pct": ag.CompactPct(), "compact_at": bd.Threshold,
 			"est_tokens": p.Total, "limit_tokens": bd.Input,
 			"window": bd.Window, "output_tokens": bd.Output, "safety_tokens": bd.Safety,

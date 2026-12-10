@@ -503,7 +503,7 @@ stdin 同时给一份 `{"tool":"…","args":{…}}`；stdout 为纯文本，或 
 `GET /api/context?conv=<id>&profile=<name>`
 
 ```json
-{"chars":92497,"raw":92497,"pct":47.4,
+{"chars":92497,"pct":47.4,
  "est_tokens":49820,"limit_tokens":1019577,
  "window":1048576,"output_tokens":8192,"safety_tokens":20807,
  "chars_per_token":2.31,"compact_pct":80,"compact_at":815661,
@@ -518,6 +518,7 @@ stdin 同时给一份 `{"tool":"…","args":{…}}`；stdout 为纯文本，或 
 - `limit_tokens`：可输入预算 `B = window − output_tokens − safety_tokens`；
   若 profile 显式配了 `max_prompt_tokens`，它直接就是 `limit_tokens`（此时 `safety_tokens = 0`）。
 - `compact_at`：压缩触发点 `T = B × compact_pct%`（token）。
+- `chars`：全部历史的字符数（含已被摘要覆盖的部分），只给人看体量，不要拿它做判定。
 - `pressure`：分项，只用于展示与排查；判定一律用 `total`。
   `messages` 含 tool_calls 参数、tool 结果与 reasoning 回传；`images` 按张计（1000/张）。
 - `chars_per_token` 是**本会话实测值**（上一轮 `usage.prompt_tokens` 折算），没测过时回退 2.0。
