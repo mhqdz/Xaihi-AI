@@ -111,10 +111,6 @@ func (a *Agent) ratioOf(c *store.Conversation) float64 {
 	return fallbackCharsPerToken
 }
 
-func (a *Agent) maxChars(c *store.Conversation) int {
-	return int(float64(a.maxTokens()) * a.ratioOf(c))
-}
-
 // ContextWindow：该模型的窗口（tokens）
 //
 //	优先 profile.context_window → 上游 /v1/models 的 meta.n_ctx → 131072
@@ -146,18 +142,6 @@ func (a *Agent) CompactPct() int {
 		return a.profile.CompactPct
 	}
 	return 80
-}
-
-// compactAt：该模型触发压缩的字符数。
-//
-// 要从预算里预留 system prompt 的位置：它不参与裁剪（人格/记忆/时间感/摘要），
-// 但一样占请求体。之前不留余量，body 压到 145,005 时加上 45,000 的 system
-// 仍然顶穿上限（实测 conv 1469 反复爆在同一处）。
-func (a *Agent) compactAt(c *store.Conversation) int {
-	// maxChars 本身就是"能发的输入上限"（窗口 − 输出上限），乘一个阈值就是压缩点。
-	// 不要再额外扣 system 预留：那会和阈值叠成 0.8−0.25=0.55，白白浪费一半窗口，
-	// 也是"要手填一堆参数"的根源。阈值默认 80%，剩下的 20% 已经够 system 提示长了。
-	return a.maxChars(c) * a.CompactPct() / 100
 }
 
 // flushInterjects：把队列中尚未消费的插话落库（作为 user 消息）。
@@ -244,13 +228,23 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 	if keep <= 0 {
 		keep = a.cfg.KeepMessages
 	}
+	// 记忆是否注入由人格 profile 决定；纯执行 profile 不该带着"她"的记忆。
+	// 整个回合算一次：每轮重算既浪费，又会让摘要阈值与真正发出去的东西对不上。
+	memText := ""
+	if a.mem != nil {
+		memText = a.mem.Render(memory.BudgetFor(a.profile.ContextWindow))
+	}
+	sys := ""
+	if a.cfg.System != "" || a.profile.System != "" || c.Summary != "" || memText != "" {
+		sys = a.buildSystem(c, memText)
+	}
 	// 摘要压缩每个回合**最多做一次**（原来在工具轮循环里，超阈值会话的每个
 	// 工具轮都会额外调一次摘要模型；而且每次重算 Summary → 系统提示前缀每轮
 	// 都变，KV 缓存全废）。下面 maybeSummarize 自己会判断阈值与新增量。
 	// 只有真会摘要时才报 compacting。
-	if a.willSummarize(c) {
+	if a.willSummarize(c, sys, specs) {
 		t.stage("compacting")
-		logx.Check("摘要压缩", a.maybeSummarize(ctx, c, keep))
+		logx.Check("摘要压缩", a.maybeSummarize(ctx, c, keep, sys, specs))
 	}
 	for round := 0; round < limit; round++ {
 		// 中途插话：把用户新消息插进本轮上下文（模型这一轮就能看到）
@@ -272,16 +266,10 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 			afterChars += wireLen(m.Content)
 		}
 		if compacted {
-			logx.Info("compact conv=%s total=%d surface=%d chars=%d->%d budget=%d",
-				c.ID, len(c.Messages), len(msgs), beforeChars, afterChars, a.compactAt(c))
+			logx.Info("compact conv=%s total=%d surface=%d chars=%d->%d budget_tok=%d",
+				c.ID, len(c.Messages), len(msgs), beforeChars, afterChars, a.budgetOf(c).Threshold)
 		}
-		// 记忆是否注入由人格 profile 决定；纯执行 profile 不该带着"她"的记忆。
-		memText := ""
-		if a.mem != nil {
-			memText = a.mem.Render(memory.BudgetFor(a.profile.ContextWindow))
-		}
-		if a.cfg.System != "" || a.profile.System != "" || c.Summary != "" || memText != "" {
-			sys := a.buildSystem(c, memText)
+		if sys != "" {
 			pfx := make([]llm.Message, 0, 2)
 			pfx = append(pfx, llm.Message{Role: "system", Content: sys})
 			if c.Summary != "" {
@@ -293,19 +281,17 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 		// KV 缓存按前缀匹配，把每轮都变的东西放最后，前面的历史才能命中。
 		// 限流 10 分钟（DSH 的 time-context 也是这个量级）：每条注入都会多占几十 token，
 		// 密到每轮一条没有意义。
+		bd := a.budgetOf(c)
+		p := a.pressureOfWire(msgs, specs, bd.Ratio)
 		if cm := a.injectClock(c); cm != nil {
 			msgs = append(msgs, *cm)
+			p.Clock = costText(cm.Content.(string), bd.Ratio)
+			p.Total += p.Clock
 		}
-		total := 0
-		for _, m := range msgs {
-			total += wireLen(m.Content)
-			for _, tc := range m.ToolCalls {
-				total += len(tc.Function.Arguments)
-			}
-		}
-		if a.maxChars(c) > 0 && total > a.maxChars(c) {
-			return fmt.Errorf("请求体已达 %d 字符（上限 %d），已中止以免爆上下文；建议新开会话",
-				total, a.maxChars(c))
+		splitSystemCheckpoint(&p, sys, c.Summary, bd.Ratio)
+		if p.Total > bd.Input {
+			return fmt.Errorf("请求已达 %d token（可输入预算 %d = 窗口 %d − 输出 %d − 余量 %d）：%s；建议新开会话",
+				p.Total, bd.Input, bd.Window, bd.Output, bd.Safety, p.String())
 		}
 		var content, reasoning strings.Builder
 		var reasonStart, reasonMs int64
@@ -363,9 +349,21 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 		// 用上游返回的真实 prompt_tokens 校准本会话的"字符/token"比例。
 		// 这是整套大小计算里唯一的实测值：压缩阈值、界面进度都靠它，
 		// 写死常数会让中文会话低估 2 倍以上（压缩永不触发）。
-		if err == nil && stats.PromptTokens > 0 && total > 0 {
-			if r := float64(total) / float64(stats.PromptTokens); r >= 0.5 && r <= 12 {
+		chars, imgs := wireChars(msgs)
+		if b, err2 := json.Marshal(specs); err2 == nil {
+			chars += len([]rune(string(b))) // 工具 schema 也是真正发出去的一部分
+		}
+		imgTok := imgs * imageTokensPerImg
+		if err == nil && stats.PromptTokens > imgTok && chars > 0 {
+			real := stats.PromptTokens - imgTok
+			if r := float64(chars) / float64(real); r >= 0.5 && r <= 12 {
 				c.CharsPerToken = r
+			}
+			// 估算偏差：这是"安全余量 S 该多大"的唯一实测依据。
+			// 现在超过 5% 才记一行，攒够数据后把 S 改成自适应（文档 §4.1）。
+			if d := stats.PromptTokens - p.Total; absInt(d) > maxInt(500, p.Total/20) {
+				logx.Warn("pressure 偏差 conv=%s est=%d actual=%d delta=%+d [%s]",
+					c.ID, p.Total, stats.PromptTokens, d, p.String())
 			}
 		}
 		if err != nil {
@@ -669,7 +667,8 @@ func liveMessages(c *store.Conversation) []store.Message {
 
 // buildSurface：返回本轮要发给模型的消息（不含 system），尽量复用缓存。
 func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, keep int) ([]llm.Message, bool) {
-	budget := a.compactAt(c)
+	bd := a.budgetOf(c)
+	budget := bd.Threshold // token
 	echo := a.llm.ReasoningField()
 
 	// 已被摘要覆盖的历史不再发送：那段的替身就是摘要本身。
@@ -715,7 +714,7 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 	// 不压缩时（总量已回到预算内）原样保留。之前无条件删，再遇到 total<=budget
 	// 就直接返回，说明就凭空消失了 —— 模型看到"内容少了一截"却没有 recall 指引。
 	preLen := len(all)
-	all = compact(all, keep, budget)
+	all = compact(all, keep, budget, bd.Ratio)
 	compacted := len(all) < preLen
 
 	var lastSeq int
@@ -729,7 +728,7 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 	return all, compacted
 }
 
-func compact(msgs []llm.Message, keep int, budget int) []llm.Message {
+func compact(msgs []llm.Message, keep int, budget int, ratio float64) []llm.Message {
 	var sys *llm.Message
 	start := 0
 	if len(msgs) > 0 && msgs[0].Role == "system" {
@@ -739,7 +738,8 @@ func compact(msgs []llm.Message, keep int, budget int) []llm.Message {
 	body := msgs[start:]
 	total := 0
 	for _, m := range body {
-		total += msgLen(m)
+		t, imgs := costMessage(m, ratio)
+		total += t + imgs*imageTokensPerImg
 	}
 	if keep <= 0 {
 		keep = 12
@@ -753,7 +753,8 @@ func compact(msgs []llm.Message, keep int, budget int) []llm.Message {
 	cut := 0
 	remain := total
 	for cut < len(body) && remain > budget/2 {
-		remain -= msgLen(body[cut])
+		t, imgs := costMessage(body[cut], ratio)
+		remain -= t + imgs*imageTokensPerImg
 		cut++
 	}
 	// 保留下限：没超预算时以 keep 为目标；超预算时必须能砍到预算内 ✗
@@ -814,7 +815,8 @@ func compact(msgs []llm.Message, keep int, budget int) []llm.Message {
 	// 不这么做只能拒绝请求，而她本来也不需要反复看那张图。
 	var after int
 	for _, m := range out {
-		after += msgLen(m)
+		t, imgs := costMessage(m, ratio)
+		after += t + imgs*imageTokensPerImg
 	}
 	if after > budget {
 		out = stripImages(out)
@@ -845,13 +847,14 @@ func (a *Agent) summarizePlan(c *store.Conversation, keep int) (start, cut, newC
 	if start >= cut {
 		return 0, 0, 0, false
 	}
+	r := a.ratioOf(c)
 	for _, m := range c.Messages[start:cut] {
-		newChars += wireLen(m.Content)
+		newChars += costText(m.Content, r)
 	}
 	// 新增太少就先不摘：摘要模型也是一次真金白银的调用，
 	// 每个回合/每个工具轮都拿一点点新内容去重算一次不值得。
 	// （SummaryUpto==0 是第一次摘要，不设这个门槛。）
-	if c.SummaryUpto > 0 && newChars < a.compactAt(c)/8 {
+	if c.SummaryUpto > 0 && newChars < a.budgetOf(c).Threshold/8 {
 		return 0, 0, 0, false
 	}
 	return start, cut, newChars, true
@@ -859,15 +862,8 @@ func (a *Agent) summarizePlan(c *store.Conversation, keep int) (start, cut, newC
 
 // willSummarize：本轮是否真的会触发摘要压缩（与 maybeSummarize 同一份判断），
 // 用来决定要不要给前端发 compacting 阶段。
-func (a *Agent) willSummarize(c *store.Conversation) bool {
-	total := 0
-	for _, m := range c.Messages {
-		if m.Seq <= c.SummaryUpto {
-			continue // 这段已经进了摘要，不再占上下文
-		}
-		total += wireLen(m.Content)
-	}
-	if total < a.compactAt(c) {
+func (a *Agent) willSummarize(c *store.Conversation, sys string, specs any) bool {
+	if a.pressureOfConv(c, sys, specs).Total < a.budgetOf(c).Threshold {
 		return false
 	}
 	keep := a.profile.KeepMessages
@@ -880,12 +876,11 @@ func (a *Agent) willSummarize(c *store.Conversation) bool {
 
 // maybeSummarize：超过预算时，把"最近 keep 条之前"的消息交给摘要模型，
 // 生成检查点（summary + upto + model + ts）。失败不阻断本轮（降级为轻量裁剪）。
-func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep int) error {
-	total := 0
-	for _, m := range c.Messages {
-		total += wireLen(m.Content)
-	}
-	if total < a.compactAt(c) {
+func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep int, sys string, specs any) error {
+	// 触发条件与裁剪、界面、兜底闸共用同一个 pressure（见 budget.go）。
+	// 注意：这里用的是 liveMessages，摘要覆盖过的部分不算——之前 willSummarize
+	// 排除了、这里没排除，两个函数对同一件事给出了不同答案。
+	if a.pressureOfConv(c, sys, specs).Total < a.budgetOf(c).Threshold {
 		return nil
 	}
 	start, cut, _, ok := a.summarizePlan(c, keep)
@@ -1045,33 +1040,39 @@ func inlineImage(img string) string {
 	return img
 }
 
-// ContextSize 返回"当前会发给模型的字符数"与上限（与循环里的限额检查同一算法）。
-// 供前端显示上下文占用，判断大概什么时候会被截断/压缩。
-func (a *Agent) ContextSize(c *store.Conversation) (int, int) {
+// Measure 按"即将发送的形态"返回压力分项与预算（token）。
+//
+// 这是界面百分比、日志、兜底闸、摘要触发共用的唯一口径（budget.go）。
+// 与真正发送的差别只有时钟注入：它有 10 分钟限流、且调用会消费限流，
+// 这里不调用（一条时钟约几十 token，不影响判断）。
+func (a *Agent) Measure(c *store.Conversation) (Pressure, Budget) {
 	reg := tools.ForProfile(tools.Registry(), a.profile)
 	keep := a.profile.KeepMessages
 	if keep <= 0 {
 		keep = a.cfg.KeepMessages
 	}
+	bd := a.budgetOf(c)
 	msgs, _ := toWire(liveMessages(c), reg, a.llm.ReasoningField())
 	msgs = stripAllButLastImage(msgs) // 与实际发送视图一致：只留最后一张图
-	msgs = compact(msgs, keep, a.compactAt(c))
+	msgs = compact(msgs, keep, bd.Threshold, bd.Ratio)
 	memText := ""
 	if a.mem != nil {
 		memText = a.mem.Render(memory.BudgetFor(a.profile.ContextWindow))
 	}
+	sys := ""
 	if a.cfg.System != "" || a.profile.System != "" || c.Summary != "" || memText != "" {
-		sys := a.buildSystem(c, memText)
-		msgs = append([]llm.Message{{Role: "system", Content: sys}}, msgs...)
-	}
-	total := 0
-	for _, m := range msgs {
-		total += wireLen(m.Content)
-		for _, tc := range m.ToolCalls {
-			total += len(tc.Function.Arguments)
+		sys = a.buildSystem(c, memText)
+		wire := make([]llm.Message, 0, len(msgs)+2)
+		wire = append(wire, llm.Message{Role: "system", Content: sys})
+		if c.Summary != "" {
+			wire = append(wire, llm.Message{Role: "user", Content: "[更早对话的摘要]\n" + c.Summary})
 		}
+		wire = append(wire, msgs...)
+		msgs = wire
 	}
-	return total, a.maxChars(c)
+	p := a.pressureOfWire(msgs, tools.SchemaJSON(reg), bd.Ratio)
+	splitSystemCheckpoint(&p, sys, c.Summary, bd.Ratio)
+	return p, bd
 }
 
 // convIDOf：会话 id 转 int64（工具要用它绑钩子）
@@ -1150,20 +1151,6 @@ func (a *Agent) todoText() string {
 // journalHint：只给路径，不塞内容（塞进去会吃掉记忆预算，而且日记会越来越长）
 func (a *Agent) journalHint() string {
 	return (&journal.Store{Dir: config.DataPath("journal")}).Hint()
-}
-
-// msgLen：一条消息的完整字符数（Content + 所有 tool_calls 的参数）。
-//
-// compact 之前只用 wireLen(Content) 算，漏掉了 tool_calls 的 arguments ——
-// 而工具轮的绝大多数内容都在 arguments 里（bash 命令、编译输出、文件内容）。
-// 结果就是"以为砍够了，实际请求体还差几十万字符"（复现 conv 1469：算出 51,975，
-// 实际 145,569，反复顶穿 189,000 上限）。
-func msgLen(m llm.Message) int {
-	n := wireLen(m.Content)
-	for _, tc := range m.ToolCalls {
-		n += len(tc.Function.Arguments) + len(tc.Function.Name)
-	}
-	return n
 }
 
 // stripImages：把所有多模态 content 里的 image_url 换成文字占位。

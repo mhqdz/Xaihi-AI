@@ -116,7 +116,7 @@ func TestSummarizeSkipsWhenLittleNew(t *testing.T) {
 	a := New(config.Config{BaseURL: up.URL, Model: "m", KeepMessages: 1}, st, prof)
 	c := longConv(t, st)
 
-	if err := a.maybeSummarize(context.Background(), c, 1); err != nil {
+	if err := a.maybeSummarize(context.Background(), c, 1, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := atomic.LoadInt32(&summaryCalls); got != 1 {
@@ -138,7 +138,7 @@ func TestSummarizeSkipsWhenLittleNew(t *testing.T) {
 	if err := st.Save(c); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.maybeSummarize(context.Background(), c, 1); err != nil {
+	if err := a.maybeSummarize(context.Background(), c, 1, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := atomic.LoadInt32(&summaryCalls); got != 1 {
