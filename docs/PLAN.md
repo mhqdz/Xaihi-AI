@@ -10,7 +10,7 @@
 | 优先级 | 事项 | 验收 | 依赖 |
 |---|---|---|---|
 | P1 | 修 [FIXLIST-2026-12-09](FIXLIST-2026-12-09.md) 的 F-1～F-3：中断按钮不可见 / 标尺错位 / 粘贴图片无落盘路径（三条均已定位到根因） | F-1 生成中能看到中断按钮；F-2 生成中 `cur` 唯一且尾格不错判；F-3 附件落盘、能被 bash 处理 | 无 |
-| P1 | **上下文压缩的保真度**：2026-12-10 已修完"摘要覆盖过的历史仍然照发"（surface 206,769 → 13,214 token），剩下"压多少、怎么压才不丢"未解决。参照 DSH 的 8 段 checkpoint + 16% 尾部原文，详见 [DESIGN-COMPACTION](DESIGN-COMPACTION.md) | 先跑保真度基线（6 个必答问题），再按该文档 §六 的顺序推进；每步都要有前后对比数据 | 无 |
+| P1 | **上下文压缩的保真度**：2026-12-10 已修完"摘要覆盖过的历史仍然照发"（surface 206,769 → 13,214 token），剩下"压多少、怎么压才不丢"未解决。参照 DSH 的 8 段 checkpoint + 16% 尾部原文，详见 [DESIGN-COMPACTION](DESIGN-COMPACTION.md) | **先统一预算公式**（文档 §4.1）：全链路只剩一个 `pressure(wire)`，四个使用点数字一致；加结构不变量测试冻结现有行为。之后按该文档 §六 的顺序推进，每步都要有前后对比数据 | 无 |
 | P2 | **后台任务面板（给人看，不是给 agent 看）**：前端一屏看清"后台在跑什么"。数据直接来自 systemd，不做进程内登记：`systemctl --user list-units 'xaihi-*' --output=json` 取列表，逐单元 `show` 取 `ActiveState/SubState/Result/ExecMainPID/ActiveEnterTimestamp`，`journalctl --user -u <unit> -n 20 -o cat` 取尾行输出。面板显示名称、运行中/失败/已结束、已跑多久、最后一行输出；可点开完整日志，可 `systemctl --user stop` | 起 `systemd-run --user --unit=xaihi-probe bash -c '…每秒打一行…'` 后：面板 3 秒内出现该任务，显示"运行中 + 已跑 N 秒 + 最后一行输出"，2–5 秒刷新一次；任务结束显示 Result 与耗时；点"停止"单元变 inactive；xaihi 自己重启后列表仍在（数据源是 systemd，不是进程内存） | 先统一命名约定：hook 工具说明与 system prompt 里的 `systemd-run --unit=<任务名>` 改成 `--unit=xaihi-<名字>`，否则面板认不出哪些单元是自己的 |
 | P2 | **hook 每日配额 10 次不够用，需要重新规划**（用户 2026-12-09 提出，**方案未定，先别动手**） | 方案定稿后再写：至少满足"每小时唤醒看一次进度"（24 次/天）这类真实用法，同时保留防失控能力 | 见 §二「hook 配额」一节的事实与候选方向 |
 | P2 | **vision 现在全走 CPU，应尽可能改走 A770**（用户 2026-12-09 提出） | 看一张 1920×558 的图，`strata-vision` 进程出现在 Intel GPU 上（SYCL 版），xaihi 侧 TTFT 不劣化；CPU 占用从 28 线程降下来 | 需要 oneAPI（icx/icpx）——**本机未安装**；见 [报告](REPORT-2026-12-09-llm-local.md) |
@@ -58,17 +58,20 @@
 - **上下文压缩的保真度设计**（做 §一 P1 那条时先定，详见 [DESIGN-COMPACTION](DESIGN-COMPACTION.md)）：
   - **已完成**：摘要覆盖的历史不再发送（`927bfda`，`liveMessages` 跳过 `Seq <= SummaryUpto`）。
     conv 1500 的 surface 从 229,127 字符 / 206,769 token 降到 14,643 / 13,214。
-  - **参照物**：DSH（MIT，`github.com/deepseek-ai/deepseek-harness`）——8 段固定 checkpoint 模板、
-    尾部 16% 保留原文（按 token）、工具结果头 4096 + 尾 1024 确定性裁剪、压力用 provider 真实 usage。
-    这些是与模型无关的通用原则，照搬不会错。
-  - **需要按 xaihi 特性重设计、尚未拍板的四点**：
-    1. 要不要加 `compactions` 表记录每次压缩（可审计 + 支持手动压缩 + 多 profile 二次压缩）。
-       注意 §二 末尾已明确"不做 session 事件溯源"，这里只是记录压缩动作，不改消息存储；
-    2. 工具结果改"完整入库 + 发送时头尾裁剪"——能找回被截断的报错尾部，但 DB 体积会上涨；
-    3. 摘要要不要记录"生成时的目标窗口"——同一会话切到 32K 小模型时，摘要本身可能就占满窗口；
-    4. 确定性抽取与模型叙述的分工：路径/端口/命令/报错由工具层直接记录，模型只写决策与现状。
+  - **下一步第一件事：统一预算公式**（文档 §4.1）。现在有三套计数器：
+    摘要触发只算 `Content`（`loop.go:863-870`）、轻量裁剪用 `msgLen` 且 `arguments` 按**字节**算
+    （`loop.go:1161-1167`）、最终闸又自己算一遍（`loop.go:298-303`）。要合成一个
+    `pressure(wire)`：system + checkpoint + 消息正文 + tool_calls 参数 + tool 结果 + reasoning
+    + 图片（1000 token/张）+ 工具 schema（实测 8 个工具 5,516 字符）。
+    预算 `B = W − O − S`，`T = 80% × B`，`R = 16% × B`（目标值），全链路 rune + 实测字符/token 比。
+  - **其它必须先定的契约**：工具调用/结果为不可拆原子组（现在 `loop.go:770-775` 找不到 user
+    边界会退回原切点，真的会拆对）；checkpoint 先落库成功再改内存；工具结果分
+    "捕获限流 / 原始保存 / 发送投影"三层，且 `recall` 默认只匹配前 400 字（`tools.go:501`）
+    必须同步改；多 profile 的二次压缩选择；surface 缓存键补 checkpoint id 与策略版本。
   - **中文场景的硬要求**：叙述用中文，代码/路径/命令/报错逐字保留原文；否则模型会把
     `internal/store/sqlite.go` 改写成"存储模块的数据库文件"。
+  - **顺序**：先统一口径 + 结构不变量测试（冻结现有可接受行为）→ 原子性与工具组边界 →
+    投影分离 → 8 段 checkpoint + 保真度基线 → compactions 表与多 profile → 手动 `/compact`。
 - **后置**（用户要求）：消息重试、会话重命名、工具说明压缩、surface/clock 缓存淘汰（LRU/TTL）。
 - **明确不做**：session 事件溯源（把消息当事件重建请求）。单用户单进程，
   DB 存消息够用，改成事件模型收益不抵风险。

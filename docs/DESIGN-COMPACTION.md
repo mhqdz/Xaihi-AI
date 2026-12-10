@@ -1,22 +1,24 @@
-# 上下文压缩：现状、DSH 参照与待定设计
+# 上下文压缩：预算口径、实施契约与待定设计
 
-> 2026-12-10 整理。起因：conv 1500 每个新回合都从 1% 重新 prefill（122 秒），
-> 查明是"摘要覆盖过的历史仍然照发"。修完第一个问题后，剩下的**压缩率/保真度**
-> 问题需要重新设计，本文记录现状、参照物和待定的取舍。
+> 2026-12-10 整理，2026-12-10 修订（补实施契约）。
+> 起因：conv 1500 每个新回合都从 1% 重新 prefill（122 秒），查明是"摘要覆盖过的历史仍然照发"。
+> 修完第一步后，剩下的**压缩率/保真度**问题拆成三件事：先统一预算口径，再定实施契约，最后才是摘要怎么写。
 
 ## 一句话结论
 
-xiahi 的压缩此前只做了一半：**生成了摘要，但没有用摘要替换历史**。修好之后（`927bfda`），
-下一个问题是"压多少、怎么压才不丢"，这一半还没有答案。
+压缩不是"到阈值写段摘要"，而是**用同一个可计算的预算函数决定：什么时候压、压到多少、压完还剩多少**。
+口径不统一时，后面所有策略都是猜的——现在的三套计数器就是例子。
 
-## 一、现状（2026-12-10，已修完第一步）
+---
+
+## 一、现状（2026-12-10）
 
 ### 1.1 数据流
 
 ```
 请求开始
   └─ maybeSummarize(c)                     loop.go:883
-       条件：未摘要部分的字符数 ≥ compactAt(c)     loop.go:156
+       条件：Σ wireLen(Content) ≥ compactAt(c)     loop.go:863-870, 156
        规划：cut = len - keep，向前对齐到 user；start 跳过 Seq ≤ SummaryUpto   loop.go:829
        输入：c.Messages[start:cut]，**每条只取末尾 400 字**（tailRunes）
        输出：≤400 字的摘要 → c.Summary / c.SummaryUpto / c.SummaryModel / c.SummaryAt
@@ -27,16 +29,17 @@ xiahi 的压缩此前只做了一半：**生成了摘要，但没有用摘要替
   └─ 兜底闸：字符数 > maxChars(c) 则中止（不发送）
 ```
 
-### 1.2 参数
+### 1.2 三套互不相同的计量（问题根源）
 
-| 参数 | 值 | 位置 |
+| 位置 | 计什么 | 代码 |
 |---|---|---|
-| 压缩触发 | `maxChars(c) × compact_pct / 100`（默认 80%） | `loop.go:156` |
-| 保留 | 最后 `keep_messages` 条（**按条数，不按 token**） | profile |
-| 摘要输入取样 | 每条消息末尾 **400 字** | `loop.go` tailRunes |
-| 摘要输出上限 | prompt 里写死 **400 字** | `loop.go:883` |
-| 摘要模型 | `profile.summarizer`，未设则用自己 | profile |
-| 字符↔token | 会话实测比例（`usage.prompt_tokens` 折算，回退 2.0） | `store.Conversation.CharsPerToken` |
+| 摘要触发 | `utf8.RuneCountInString(Content)`，**不含** tool_calls 参数 | `loop.go:863-870` |
+| 轻量裁剪 | `msgLen`：Content 走 rune，**arguments/name 走 `len()` 字节** | `loop.go:1161-1167` |
+| 最终闸 | `wireLen(Content) + len(tc.Function.Arguments)`，同样混用单位 | `loop.go:298-303` |
+
+后果举例：`write` 工具写一个 100KB 文件时，`tool_calls.arguments` 约 100KB，
+**摘要触发完全看不到这部分**，而裁剪和最终闸看得见——工具密集型会话会漏触发。
+另外 `len()` 对中文按字节算，会高估约 3 倍。
 
 ### 1.3 已修：摘要覆盖的历史不再发送
 
@@ -52,9 +55,27 @@ xiahi 的压缩此前只做了一半：**生成了摘要，但没有用摘要替
 
 代价：已摘要的会话会重新 prefill 一次（前缀变了），之后稳定。
 
+### 1.4 工具输出的当前形态（不是"只留头部"）
+
+`clipOutput`（`internal/tools/tools.go:396-415`）已经是**头 60% + 尾 40%**：
+
+```go
+head := limit * 6 / 10
+tailN := limit - head
+return string(r[:head]) + "…（中间省略 N 字符）… 完整输出已存 <path>…" + string(r[len(r)-tailN:])
+```
+
+超长时全文写入 `~/.data/xaihi/out/<nano>.txt`，消息里带路径。所以：
+
+- **不需要**再讨论"只留头部丢报错"——已经有了；
+- 真正的问题是**恢复模型不统一**：DB 里是截断后的文本，全文在文件里，`recall` 又只拿前 400 字匹配
+  （`tools.go:501`，默认 `level="summary"`），三处对"完整内容"的定义不一致。
+
+---
+
 ## 二、DSH 怎么做（开源参照）
 
-MIT，仓库 `github.com/deepseek-ai/deepseek-harness`。压缩是**一条可插拔管线**，不是一个函数：
+MIT，仓库 `github.com/deepseek-ai/deepseek-harness`。压缩是**一条可插拔管线**：
 
 | 包 | 职责 |
 |---|---|
@@ -65,16 +86,45 @@ MIT，仓库 `github.com/deepseek-ai/deepseek-harness`。压缩是**一条可插
 | `dsh-command-compact` | 手动 `/compact` |
 | `dsh-token-meter` | 上下文压力测量 |
 
-### 2.1 参数
+### 2.1 预算公式（源码 `resolveCompactSpec`）
 
 ```js
-DEFAULT_THRESHOLD_RATIO = 0.8      // 用到 80% 触发
-DEFAULT_RETAIN_RATIO    = 0.16     // 尾部 16% 保留原文（按 token）
-headroomTokens          = 65536    // 摘要调用最多给 64K token
-thresholdTokens = min(contextWindow * 0.8, 预算 - headroom)
+messageBudgetTokens  = contextWindow - reservedCompletionTokens
+pressureBudgetTokens = messageBudgetTokens - headroomTokens
+thresholdTokens      = floor(min(contextWindow × 0.8, pressureBudgetTokens))
+retainTokens         = floor(messageBudgetTokens × 0.16)     // 可被 retainTokens 覆盖
+约束：retainTokens < thresholdTokens，否则启动报配置错
 ```
 
-### 2.2 摘要 prompt（要点）
+以 1M 窗口、输出预留 64K 为例：
+
+```text
+messageBudget  = 1,000,000 − 65,536 = 934,464
+pressureBudget = 934,464 − 65,536   = 868,928
+threshold      = min(800,000, 868,928) = 800,000     ← 80% 触发
+retain         = 934,464 × 0.16 ≈ 149,514            ← 尾部保留原文
+```
+
+### 2.2 `maxTokens` 是**输出**上限，不是输入余量
+
+```js
+const headroomTokens = config.headroomTokens ?? 65536;
+const maxTokens      = config.maxTokens ?? headroomTokens;     // 默认 65,536
+...
+maxTokens: config.maxTokens,        // 直接传给 summarization 的 LLM 调用
+```
+
+OpenAI 兼容语义里 `max_tokens` 就是**这次生成的上限**。所以：
+
+```text
+摘要输入 = 被压缩区间的完整消息（不截断，大小可到几十万 token）
+摘要输出 ≤ 65,536 token（与 headroomTokens 同值，只是默认值复用，不是同一个概念）
+```
+
+`headroomTokens` 在这套配置里承担两个角色：给"请求 → 窗口"留的安全余量，
+以及摘要输出的默认上限。两者数值恰好相同，但语义独立。
+
+### 2.3 摘要 prompt 要点
 
 固定 8 段 Markdown，空段写 `(none)`，一段都不许省：
 
@@ -89,21 +139,10 @@ thresholdTokens = min(contextWindow * 0.8, 预算 - headroom)
 ## Critical Context                决策与理由、约束、用户偏好、待定问题
 ```
 
-硬性要求：保留精确路径、命令、报错原文、标识符、数值、函数签名；用户反馈与纠正要忠实记录；
-不许提"这是摘要请求"。已有 checkpoint 时要求**合并**（保留仍成立的事实、丢掉过时的），不是叠加。
+硬性要求：保留精确路径、命令、报错原文、标识符、数值、函数签名；用户反馈与纠正要忠实记录。
+已有 checkpoint 时**合并**（保留仍成立的事实、丢掉过时的），不是叠加。
 
-摘要作为一条 user 消息注入，带固定前言：
-
-```text
-This is an automatically generated checkpoint condensing an earlier span of the
-conversation to free up context. Treat the captured context as established
-background and build on it without restating it. Continue the task directly from
-the messages that follow, without acknowledging this checkpoint.
-
-<compacted-summary> … </compacted-summary>
-```
-
-### 2.3 工具结果裁剪（独立于摘要，不用模型）
+### 2.4 工具结果裁剪（独立、不用模型）
 
 ```js
 PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
@@ -112,10 +151,12 @@ DEFAULTS = { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }
 
 确定性、可重放：同样的输出永远裁成同样的样子，前缀缓存不受影响。
 
-### 2.4 压力测量
+### 2.5 压力测量
 
 用 provider 返回的真实 usage（`inputTokens + cacheReadTokens + cacheWriteTokens`）；
 `CHARS_PER_TOKEN = 4` **只用于还没发出去的新消息**。
+
+---
 
 ## 三、差距对比
 
@@ -126,100 +167,211 @@ DEFAULTS = { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }
 | 摘要输入 | 被压缩的**完整消息** | 每条只取末尾 **400 字** |
 | 摘要输出 | 最多 64K token | 400 字 |
 | 摘要结构 | 8 段固定模板 | 一段口语概括 |
-| 旧摘要 | 合并 | 有 `[已有摘要]` 合并 ✓ |
-| 工具结果 | 完整保存，压缩时头尾裁剪 | **入库即截断**到 8000，且只留头部 |
-| 压力测量 | 真实 usage | 已改为实测比例 ✓ |
+| 旧摘要 | 合并（prompt 明确要求） | **已合并**：`[已有摘要]` + `[新增对话]` 一起喂（`loop.go:895-909`），不是差距 |
+| 工具结果 | 完整保存，压缩时头尾裁剪 | 入库即头 60% + 尾 40%（8000 字符上限）+ 全文文件 |
+| 压力测量 | 真实 usage + wire 估算 | 已改为实测比例 ✓，但**三套计数器不统一** ✗ |
 | 手动压缩 | `/compact` | 无 |
 | 压缩记录 | checkpoint 事件（可回放/审计） | `Summary` 单字段覆盖 |
+| 压缩中提示 | 有 | **已有**：`stage("compacting")`（`loop.go:251`）→ 前端"压缩中…"（`App.jsx:1434`） |
 
-## 四、需要按 xiahi 特性重设计的点（待讨论）
+---
 
-### 4.1 存储模型：Summary 字段 vs 压缩记录
+## 四、实施契约（动代码之前必须先定）
 
-DSH 是 append-only 事件日志，压缩写 checkpoint 事件——可回放、可审计、可撤销。
-xiahi 是 `c.Summary` + `c.SummaryUpto` 覆盖式：压坏了没有回退路径，也看不到压过几次、
-每次压了什么。
+### 4.1 唯一的预算与压力公式
 
-**注意**：PLAN.md §二 已经明确"不做 session 事件溯源"。所以这里不是照搬，而是折中：
-新增一张 `compactions` 表（`conv_id, upto_seq, summary, model, tokens_before, tokens_after,
-created_at`），只记录压缩动作，不改变消息存储模型。
+**这是本文档最重要的一节。** 所有阈值、裁剪、界面百分比、兜底闸都用同一个函数算，
+不允许任何地方再自己数一遍。
 
-**待定**：要不要做？收益是可追溯 + 支持手动 `/compact` + 多 profile 二次压缩的判断依据。
+#### 符号
 
-### 4.2 工具结果应该完整入库，发送时再裁
+| 符号 | 含义 | 来源 |
+|---|---|---|
+| `W` | 上下文窗口（token） | `profile.context_window`，未设则上游 `/v1/models` 的 `n_ctx` |
+| `O` | 本次回复预留（token） | `profile.max_tokens_out`，默认 8192 |
+| `S` | 安全余量（token） | 见 §4.1.4，不是常数 |
+| `B` | **可输入预算** = `W − O − S` | |
+| `T` | 压缩触发点 = `floor(B × compact_pct / 100)` | `compact_pct` 默认 80 |
+| `R` | 尾部保留目标 = `floor(B × retain_pct / 100)` | `retain_pct` 默认 16，**目标值不是硬指标** |
+| `r` | 字符/token 比 | `Conversation.CharsPerToken`（上游 usage 折算），回退 2.0 |
 
-现状（`internal/tools/plugin.go:212,232`、`tools.go:397`）：
-
-```go
-clipOutput(out, 8000)   // 按 rune 截断，全文另存 ~/.data/xaihi/out/<nano>.txt
-```
-
-问题有两个：
-
-1. **截断是纯头部**：一个大日志只看得到开头，而结尾往往才是报错所在；
-2. **一次性**：入库后无法再换策略，压缩阶段想按"头 4096 + 尾 1024"重裁也没有数据。
-
-建议：完整入库，发送时按 DSH 的 head + tail 规则裁剪。
-
-**待定**：DB 体积会涨（现在每条约 8000 字符封顶），是否接受？
-
-### 4.3 多 profile：摘要要跟目标窗口走
-
-同一会话可切 profile（1M 本地 / 128K 云端 / 32K 小模型），DSH 只有一个模型没这个问题。
-
-现在：一份为 1M 生成的 checkpoint 若有 20K token，切到 32K 模型时光摘要就占六成窗口。
-
-需要：摘要记录"生成时的目标窗口"；切到更小窗口时触发二次压缩（摘要的摘要）。
-
-### 4.4 中文场景：叙述中文，精确串英文
-
-DSH 的要求是 "concise English engineering prose"。xiahi 是中文对话，但路径、命令、
-报错必须原样。
-
-prompt 必须写清：**叙述用中文，代码/路径/命令/报错/标识符逐字保留原文**。
-不写清楚，模型会把 `internal/store/sqlite.go` 写成"存储模块的数据库文件"，那份摘要就废了。
-
-### 4.5 摘要模型的能力边界
-
-DSH 用自家模型写 checkpoint。xiahi 的摘要模型可能是本地 35B，写 64K token 的结构化
-checkpoint 未必稳（漏段、编造）。
-
-建议分工：**确定性抽取 + 模型叙述**。路径、端口、命令、报错这些由工具层直接记录（不经过模型），
-模型只写"决策、现状、下一步"这几段。精确串永远不会被改写。
-
-### 4.6 压缩时机与中断
-
-xiahi 在回合开头压缩，本地模型压一次要几十秒，用户点中断时压缩还在跑。
-DSH 有手动 `/compact`，可以选空闲时做。xiahi 目前没有手动入口。
-
-## 五、怎么判断压得好（保真度基线）
-
-不能靠感觉。方法：拿一段真实历史，压缩后只给压缩结果，问一组**必须能答对**的问题：
+#### 压力函数
 
 ```text
-1. 当前任务目标是什么？
-2. 正在改哪个文件？改了什么？
-3. 上一次报错的原文是什么？
-4. 下一步该做什么？
-5. 涉及哪些端口/服务？
-6. 用户明确否决过什么？
+pressure(wire) = cost(system) + cost(checkpoint) + cost(tools) + cost(clock) + Σ cost(msg)
+
+cost(msg) =
+      ceil(runes(Content) / r)                          // 正文；tool 结果也在 Content 里
+    + Σ_tc [ ceil(runes(tc.Arguments) / r) + ceil(runes(tc.Name) / r) ]
+    + ceil(runes(Reasoning) / r)      if reasoning 回传
+    + imageCount(msg) × 1000                          // 按张固定档位，不按 base64 长度
+    + MSG_OVERHEAD                                    // 角色/分隔符，经验值 4
+
+cost(system)     = ceil(runes(buildSystem(c)) / r)
+cost(checkpoint) = ceil(runes(c.Summary) / r)         // 摘要作为一条 user 消息发送
+cost(tools)      = ceil(runes(json(SchemaJSON(reg))) / r)
+cost(clock)      = ceil(runes(clockText) / r)         // 有注入时才有
 ```
 
-对比压缩前能不能答对，算通过率。这套问题集本质上就是 DSH 那 8 段模板的评分表。
+**单位统一用 rune，不用 byte。** 现在 `msgLen` 里 `len(tc.Function.Arguments)` 是字节，
+中文参数会被高估约 3 倍，属于要修的口径 bug。
 
-**第一步**：拿 conv 1500 的前 215 条（144,405 字符）和现有那条 1256 字摘要跑一遍，
-作为后续所有改动的对照基线。
+实测参考值（`llm-local` 当前 8 个工具）：`cost(tools)` 的 schema 是 5,516 字符 ≈ 2.4K token。
 
-## 六、建议顺序
+#### 四个使用点
 
-1. **跑保真度基线**（不改代码）——先知道现在丢多少；
-2. **工具结果完整入库 + 发送时头尾裁剪**（4.2）——同时解决"入口就丢信息"和"压缩策略无法调整"；
-3. **8 段 checkpoint + 保留 16% 尾部**（照搬 DSH，加中文/精确串规则，4.4）；
-4. **`compactions` 表 + 手动压缩 + 多 profile 二次压缩**（4.1 / 4.3）——工程结构，可以慢慢来。
+| 用途 | 判定 |
+|---|---|
+| 摘要触发 | `pressure(当前 wire) ≥ T` |
+| 轻量裁剪 | 目标降到 `≤ T × 0.5`，但不得低于 `R`（工具组完整性优先，见 §4.2） |
+| 界面 / 日志 | 报 `pressure` 与分项，分母是 `B` |
+| 最终闸 | `pressure(wire) > B` 才中止；中止前必须先尝试裁剪、再尝试剥图 |
 
-## 七、顺带发现（非压缩本身，但影响压缩效果）
+#### 安全余量 S
 
-- `clipOutput` 按 rune 截断，但只保留头部；工具输出里的**报错通常在尾部**，等于把最有用的部分丢了。
-- 摘要 prompt 与实现不一致的风险：prompt 说"不超过 400 字"，而 `tailRunes(..., 400)` 也是 400，
-  两个 400 是巧合，改动时容易只改一个。
-- 压缩发生在请求前、且在 SSE 流之外：压缩慢会导致首字延迟，界面目前没有"正在压缩"的提示。
+估算永远有误差（tokenizer 差异、工具 schema 变化、下一条消息）。S 由三取大：
+
+```text
+S = max( 2048,
+         ceil(B × 0.02),
+         ceil(1.2 × 最近 N 次估算误差的最大值) )
+```
+
+其中"估算误差" = `usage.prompt_tokens − pressure(发送前)`，每轮记录。这样估算偏小时自动放大余量。
+
+#### 不变量
+
+- **I1 单调**：往 wire 里加一条消息，`pressure` 不会变小；
+- **I2 一致**：`pressure` 算的就是**即将发出去的那份 wire**，不是 `c.Messages` 全量；
+- **I3 可复算**：同样的输入必得同样的结果（除 clock 外无时间依赖），便于测试与排查；
+- **I4 单位唯一**：全链路 rune + `r`，不再出现 byte。
+
+### 4.2 工具调用与结果是不可拆的原子组
+
+必须保证：
+
+- 保留 assistant 的 `tool_calls`，就必须保留它对应的**全部** tool 结果；
+- 保留任一 tool 结果，就必须保留对应 assistant；
+- 一个 assistant 的多个并行 `tool_calls` 不能只保留其中一部分；
+- 工具截图等"附加 user 消息"的归属要明确。
+
+现状有真实缺口（`loop.go:770-775`）：
+
+```go
+origCut := cut
+for cut > 0 && body[cut].Role != "user" { cut-- }
+if cut == 0 && origCut > 0 { cut = origCut }   // 连续工具轮里退回去 = 拆对
+```
+
+新规则：**找不到 user 边界时，宁可超预算也不拆对**。若因此超过 `B`，
+中止并明确报"单组工具链过大（N token）"，而不是静默拆开或静默丢结果。
+
+### 4.3 checkpoint 必须提交成功后才生效
+
+现状（`loop.go:935-940`）：先改内存里的 `Summary/SummaryUpto`，最后才 `Save`；
+调用方 `logx.Check("摘要压缩", …)` 只记日志、继续本轮。若 Save 失败：
+
+- 内存里有新摘要 → `liveMessages` 立刻隐藏旧历史；
+- DB 里没有 → 下次启动历史全回来（多一次冷启动，不是丢数据，但状态不一致）。
+
+新规则：
+
+1. 先算好摘要与覆盖范围，**原子提交**（摘要正文、起止 seq、模型、时间、策略版本）；
+2. 提交成功后才更新内存中的当前指针；
+3. 上游失败、空输出、取消、DB 写失败 → 内存与 DB 都保持旧状态；
+4. 失败可重试，且不会重复推进覆盖范围（幂等：同一区间重复压缩结果一致）。
+
+### 4.4 "完整入库"要分三层，不能简单取消限制
+
+| 层 | 职责 | 现状 | 目标 |
+|---|---|---|---|
+| L1 进程捕获 | 防命令无限输出打爆内存 | `clipOutput(8000)` 头尾保留 + 全文文件 | 保留，但上限可按工具类型配置 |
+| L2 原始保存 | DB 全文 或 稳定文件引用 | DB 存截断文本 + 文件路径 | **要么** DB 全文，**要么** 引用 + 大小 + 索引；二者选一，别双份 |
+| L3 发送投影 | 按 head/tail 与预算确定性裁剪 | 无（入库时已截断） | 发送时投影，可随预算变化 |
+
+配套必须一起改，否则"完整入库"没有意义：
+
+- `recall` 默认 `level="summary"` 会把工具消息截前 400 字再匹配（`tools.go:501`），
+  **尾部报错即使入库也搜不到** → 需要 `level=full` / 按 seq 读 / 从全文文件回读；
+- 文件生命周期：清理策略、权限、删除会话时是否连带删除；
+- 避免 `Content` 与 `ToolResult` 双份保存全文导致体积翻倍。
+
+### 4.5 多 profile：不只是"记录目标窗口"
+
+同一会话可切 profile（1M 本地 / 128K 云端 / 32K 小模型）。必须回答：
+
+1. 二次压缩按**完整 surface** 还是只按摘要大小触发？→ 按 `pressure ≥ T`，与主路径同一条公式；
+2. 小窗口下，已有摘要与必须保留的最新工具链冲突时谁优先？→ **工具链优先**（I4），摘要重写；
+3. 如何避免每轮重复"摘要的摘要"？→ 记录"上次压缩所用的目标窗口"，窗口没变小就不重复；
+4. 切回大窗口时用低保真摘要还是恢复更早的高保真 checkpoint？→ **恢复更早版本**（见 §4.6）；
+5. 小增量跳过规则（现在 `newChars < compactAt/8`）是否允许被小窗口硬预算覆盖？→ 允许。
+
+### 4.6 压缩记录与版本选择
+
+`compactions` 表（不是通用事件溯源——PLAN.md §二已明确不做）：
+
+```sql
+conv_id, upto_seq, from_seq, summary, model, target_window,
+tokens_before, tokens_after, policy_version, parent_id, created_at
+```
+
+- 每次压缩插一条，**不覆盖**；
+- 会话上存"当前生效的 checkpoint id"；
+- 切 profile 时按 `target_window` 选最合适的版本；切回大窗口可恢复更早的高保真版本，
+  而不是反复对同一份摘要做有损压缩。
+
+### 4.7 缓存键
+
+surface 缓存键（`loop.go:688-689`）现在只有 `profile / budget / reasoningField / summaryUpto`。
+需要补：
+
+- `checkpointID`（同 `SummaryUpto` 换摘要内容时必须重建）；
+- `retainPolicy`（保留比例）；
+- `prunePolicyVersion`（工具结果裁剪策略版本）。
+
+否则改策略后仍在复用旧 surface。
+
+---
+
+## 五、测试（比"六问"更硬的部分）
+
+| 类别 | 测什么 |
+|---|---|
+| **结构** | 各种预算切点下，`tool_call` 与 `tool` 永远配对；并行 `tool_calls` 不被拆半 |
+| **口径** | 同一 wire 上 `pressure` 与最终闸、界面、日志四个数字一致；加消息后单调不减 |
+| **增量** | 第二次压缩只使用旧摘要 + 新增区间；旧决策不被覆盖 |
+| **任务** | 只带压缩结果继续跑一个真实多工具任务（不只看六道题） |
+| **失败矩阵** | 摘要失败 / 空摘要 / 取消 / DB 写失败后，下一请求仍包含**完整未提交历史** |
+| **保真度** | 六问：任务目标、正在改的文件、上次报错原文、下一步、端口/服务、用户否决过什么 |
+
+---
+
+## 六、实施顺序
+
+1. **补统一 pressure/budget 计算 + 结构不变量测试**，先冻结现有可接受行为；
+2. 修 **checkpoint 提交原子性** 与**工具组边界**（失败不丢历史、任何裁剪不拆工具对）；
+3. 建立**工具原始结果与发送投影的分离**，同时处理 recall、UI、文件生命周期；
+4. 引入 **8 段 checkpoint** 与按 token 的尾部目标，跑六问 + 多轮任务保真度基线；
+5. 加入 **compactions 记录** 与多 profile 选择/二次压缩；
+6. 最后做**手动 `/compact`**、界面展示与 prompt 优化。
+
+顺序原则：**先保证"任何情况下合法、不丢未提交历史、能找回原文"，再追求摘要写得漂亮。**
+
+---
+
+## 七、对具体方案的取舍
+
+- **8 段 checkpoint**：可以采用，但输出上限别写死。建议
+  `摘要输出上限 = min(32K, max(4K, 被压缩区间 token × 10%))`，与目标窗口无关地自适应。
+- **中文场景硬要求**：叙述用中文，代码/路径/命令/报错/标识符**逐字保留原文**。
+  不写清楚，模型会把 `internal/store/sqlite.go` 写成"存储模块的数据库文件"。
+- **确定性抽取 + 模型叙述**：路径、端口、命令、报错由工具层直接记录（不经过模型改写），
+  模型只写"决策、现状、下一步"。抽取结果必须带 `seq` 或文件引用，否则找不回完整上下文。
+- **工具结果裁剪**：已经是头 60% + 尾 40%，与新方案兼容；剩下的问题是恢复路径不统一（§4.4）。
+
+## 八、顺带记录（不属于压缩，但会影响它）
+
+- `msgLen` 里 `arguments` 用 `len()`（字节），与全链路 rune 口径不一致（§4.1 要修）。
+- 摘要 prompt 的"400 字"与 `tailRunes(..., 400)` 两个 400 是巧合，改动时容易只改一个。
+- 压缩发生在请求前、SSE 之外，但**已有** `stage("compacting")` 提示；
+  本地模型压缩一次几十秒，用户能看到"压缩中…"，这部分不需要再改。

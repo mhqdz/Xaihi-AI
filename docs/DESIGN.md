@@ -77,6 +77,10 @@ initialize → tools/list → tools/call
 两个阈值是同一个数：compact_pct（默认 80%）
   · 触发前：maybeSummarize 生成摘要（模型写，保留 keep_messages 条最近消息）
   · 触发后：compact 才裁剪（切点只要求"不落在 tool 消息上"，避免拆散 tool_call/结果）
+  · 预算与压力只有一个定义（见 [DESIGN-COMPACTION](DESIGN-COMPACTION.md) §4.1）：
+    B = 窗口 − 输出预留 − 安全余量；pressure(wire) = system + checkpoint + 正文
+    + tool_calls 参数 + tool 结果 + reasoning + 图片 + 工具 schema；
+    摘要触发、轻量裁剪、界面百分比、兜底闸四处共用同一个函数
   · 摘要覆盖过的历史不再发送（2026-12-10 修）：liveMessages 跳过 Seq <= SummaryUpto，
     摘要就是那一段的替身。此前只把摘要当额外一条消息插进去、历史照发，结果是
     摘要白花钱、每轮多背 8 万 token、跨回合必然重新 prefill。
