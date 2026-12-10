@@ -503,16 +503,24 @@ stdin 同时给一份 `{"tool":"…","args":{…}}`；stdout 为纯文本，或 
 `GET /api/context?conv=<id>&profile=<name>`
 
 ```json
-{"chars":89677,"max":189000,"est_tokens":49820,"limit_tokens":105000,"window":131072,
- "chars_per_token":2.31,"compact_pct":80,"compact_at":84000,"raw":92497,
- "messages":43,"summary":false,"pct":47.4}
+{"chars":92497,"raw":92497,"pct":47.4,
+ "est_tokens":49820,"limit_tokens":1019577,
+ "window":1048576,"output_tokens":8192,"safety_tokens":20807,
+ "chars_per_token":2.31,"compact_pct":80,"compact_at":815661,
+ "pressure":{"system":1939,"checkpoint":0,"tools":2297,"clock":0,
+             "messages":45584,"images":0,"total":49820},
+ "messages":43,"summary":false}
 ```
 
-- 单位：接口对外用 **token**（配置也是 token）；内部裁剪按**字符(rune)**，`chars ÷ chars_per_token ≈ tokens`。
-  `chars_per_token` 是**本会话实测值**（上一轮上游返回的 `usage.prompt_tokens` 折算，存在会话上），
-  没测过时回退 2.0。以前这里写死 1.8、裁剪那边写死 4，同一条消息两个数：
-  界面报 17% 时真实已经 28%，压缩阈值则被算到窗口之外，永远不触发（2026-12-09 修）。
-- `limit_tokens`：该 profile 的输入上限（`max_prompt_tokens`，默认 105000）
+- 单位：**token**。`est_tokens` 就是 `pressure.total`，由 `agent.Measure` 算出；
+  界面百分比 = `est_tokens / limit_tokens`，与摘要触发、裁剪、兜底闸是**同一个函数**
+  （见 [DESIGN-COMPACTION](DESIGN-COMPACTION.md) §4.1）。
+- `limit_tokens`：可输入预算 `B = window − output_tokens − safety_tokens`；
+  若 profile 显式配了 `max_prompt_tokens`，它直接就是 `limit_tokens`（此时 `safety_tokens = 0`）。
+- `compact_at`：压缩触发点 `T = B × compact_pct%`（token）。
+- `pressure`：分项，只用于展示与排查；判定一律用 `total`。
+  `messages` 含 tool_calls 参数、tool 结果与 reasoning 回传；`images` 按张计（1000/张）。
+- `chars_per_token` 是**本会话实测值**（上一轮 `usage.prompt_tokens` 折算），没测过时回退 2.0。
 - `window`：模型窗口，优先 `profiles.json.context_window`，否则读上游 `GET /v1/models`（10 分钟缓存）：
   本地引擎看 `meta.n_ctx`，云端兼容接口看顶层 `context_window` / `context_length`；都没有才兜底 131072
 - `compact_pct` / `compact_at`：达到上限的百分之几（默认 80）触发摘要 + 裁剪
