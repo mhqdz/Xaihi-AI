@@ -201,6 +201,23 @@ func (s *SQLiteStore) MarkRunningFailed() (int64, error) {
 	return res.RowsAffected()
 }
 
+// SaveSummary：只更新摘要四列，成功后调用方才应该改内存里的 c。
+func (s *SQLiteStore) SaveSummary(id string, summary string, upto int, model string, at time.Time) error {
+	var sat any
+	if !at.IsZero() {
+		sat = at.Format(time.RFC3339Nano)
+	}
+	res, err := s.db.Exec(`UPDATE conversations SET summary=?,summary_upto=?,summary_model=?,summary_at=?,updated_at=? WHERE id=?`,
+		summary, upto, model, sat, time.Now().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return os.ErrNotExist
+	}
+	return nil
+}
+
 func (s *SQLiteStore) Save(c *Conversation) error {
 	tx, err := s.db.Begin()
 	if err != nil {

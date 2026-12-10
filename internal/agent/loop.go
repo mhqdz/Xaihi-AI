@@ -931,12 +931,21 @@ func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep 
 	if err != nil || strings.TrimSpace(out) == "" {
 		return err
 	}
-	c.Summary = strings.TrimSpace(out)
-	c.SummaryUpto = c.Messages[cut-1].Seq
+	// 先落库，成功了才改内存。
+	// 反过来（先改内存再 Save）一旦写失败，liveMessages 已经按新检查点隐藏了旧历史，
+	// 但这轮结束时库里并没有它——本轮看到的历史和下一轮不一致。
+	summary := strings.TrimSpace(out)
+	upto := c.Messages[cut-1].Seq
+	at := time.Now()
+	if err := a.st.SaveSummary(c.ID, summary, upto, sr.ModelID, at); err != nil {
+		return err // 内存保持旧状态，下一轮会重试
+	}
+	c.Summary = summary
+	c.SummaryUpto = upto
 	c.SummaryModel = sr.ModelID
-	c.SummaryAt = time.Now()
+	c.SummaryAt = at
 	// 摘要元数据就在 SummaryModel / SummaryAt 里，不再往 KV 写一份
-	return a.st.Save(c)
+	return nil
 }
 
 func tailRunes(s string, n int) string {

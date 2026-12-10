@@ -76,6 +76,14 @@ type Store interface {
 
 	// 流式预分配：先占一行（status=running），之后按 seq 回填内容。
 	// 不支持增量的实现（JSONStore）可以返回错误，调用方会退回“结束时一次性 Save”。
+	// SaveSummary：原子写入摘要检查点（只更新摘要相关列）。
+	//
+	// 为什么要单独一个方法：原来 maybeSummarize 是"先改内存里 c 的
+	// Summary/SummaryUpto，最后再 Save(c)"，Save 失败时内存里已经有了新检查点，
+	// liveMessages 会立刻隐藏旧历史，而库里没有——本轮与下一轮看到的历史不一致。
+	// 用定点 UPDATE 之后，调用方可以先落库、成功了再改内存。
+	SaveSummary(id string, summary string, upto int, model string, at time.Time) error
+
 	InsertPending(convID int64, role string) (int, error)
 	UpdateMessage(convID int64, seq int, content, reasoning string, reasoningMs int64, status string) error
 	DeleteMessage(convID int64, seq int) error
@@ -132,6 +140,15 @@ func (s *JSONStore) Get(id string) (*Conversation, error) {
 }
 
 var seqMu sync.Mutex
+
+func (s *JSONStore) SaveSummary(id string, summary string, upto int, model string, at time.Time) error {
+	c, err := s.Get(id)
+	if err != nil {
+		return err
+	}
+	c.Summary, c.SummaryUpto, c.SummaryModel, c.SummaryAt = summary, upto, model, at
+	return s.Save(c)
+}
 
 func (s *JSONStore) Save(c *Conversation) error {
 	seqMu.Lock() // 单进程内串行；跨进程靠文件 flock（writeProfiles 那套同款思路）
