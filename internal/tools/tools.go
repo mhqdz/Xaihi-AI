@@ -393,26 +393,39 @@ func runScreenshot(ctx context.Context, args map[string]any, _ *Env) (any, error
 	return "截屏完成：/shots/" + out + "\n（要看内容就调 view_image；不读的话它不会占上下文）", nil
 }
 
-// clipOutput：超长时保留首尾并标明"省略了多少、完整内容在哪"，绝不静默丢弃
-func clipOutput(s string, limit int) string {
+// maxStoredOutput：单条工具输出入库的硬上限。
+//
+// 为什么不设成 8000 了：完整内容要能被 recall 找回来、也要能被重新投影。
+// 入库时就截断等于把"原始的、可以重新裁的东西"一次性丢掉，
+// 后面想换裁剪策略（头尾比例、按工具类型）都没有数据可用。
+// 但也不能无上限：一条 `cat 大文件` 能把 SQLite 撑到几个 GB。
+const maxStoredOutput = 2 << 20 // 2 Mi 个字符
+
+// capToolOutput：入库前只做"防失控"的硬截断，正常输出**原样入库**。
+//
+// 真正的裁剪发生在发送时（agent.toWire 的 projectToolResult）：头 4096 + 尾 1024。
+// 这样裁剪策略可以随时调整，而库里的原文不动。
+func capToolOutput(s string) string {
 	r := []rune(s)
-	if len(r) <= limit || limit <= 0 {
+	if len(r) <= maxStoredOutput {
 		return s
 	}
+	// 极端情况（超过 2Mi 字符）：仍然落文件，消息里只留头尾和路径。
 	dir := config.DataPath("out")
 	_ = os.MkdirAll(dir, 0o755)
 	name := fmt.Sprintf("%d.txt", time.Now().UnixNano())
 	full := filepath.Join(dir, name)
+	head, tailN := 20000, 8000
 	if err := os.WriteFile(full, []byte(s), 0o644); err != nil {
-		return string(r[:limit]) + fmt.Sprintf("\n…（还有 %d 字符未显示）", len(r)-limit)
+		return string(r[:head]) + fmt.Sprintf("\n…（输出过大，后面 %d 字符未保存）", len(r)-head)
 	}
-	head := limit * 6 / 10
-	tailN := limit - head
 	return string(r[:head]) +
-		fmt.Sprintf("\n…（中间省略 %d 字符）\n完整输出已存 %s（共 %d 字符），需要看某段用 sed -n '起,止p' %s\n…\n",
-			len(r)-limit, full, len(r), full) +
+		fmt.Sprintf("\n…（输出共 %d 字符，超过入库上限，完整内容已存 %s，用 sed -n '起,止p' 分段看）\n…\n", len(r), full) +
 		string(r[len(r)-tailN:])
 }
+
+// clipOutput：保留旧名字给插件路径用（插件输出同样走 capToolOutput）。
+func clipOutput(s string, _ int) string { return capToolOutput(s) }
 
 var _ = json.Marshal
 
@@ -442,6 +455,12 @@ func runRecall(ctx context.Context, args map[string]any, env *Env) (any, error) 
 		var out []string
 		for _, m := range msgs {
 			if m.Seq >= center-2 && m.Seq <= center+2 {
+				// 中心那条给**全文**（上限 32K 字符）：发送时工具结果被裁掉了中间，
+				// 模型靠 around=<seq> 才能把那段读回来；邻近几条仍然只给摘要。
+				if m.Seq == center {
+					out = append(out, fmt.Sprintf("#%d [%s] %s", m.Seq, m.Role, truncate(m.Content, 32000)))
+					continue
+				}
 				out = append(out, fmt.Sprintf("#%d [%s] %s", m.Seq, m.Role, truncate(m.Content, 400)))
 			}
 		}
@@ -499,7 +518,9 @@ func runRecall(ctx context.Context, args map[string]any, env *Env) (any, error) 
 		}
 		body := m.Content
 		if level == "summary" && m.Role == "tool" {
-			body = truncate(body, 400) // 工具输出只截前 400 字参与匹配，避免大块文本
+			// 只匹配前 400 字会漏掉尾部（报错通常在最后）。改成头尾各 128K 采样：
+			// 扫描量有上界，但两端都能命中。
+			body = headTailSample(body, 128<<10)
 		}
 		if match(body) {
 			hits = append(hits, hit{m.Seq, m.Role, snippet(body, q, 60), level == "summary"})
@@ -516,6 +537,16 @@ func runRecall(ctx context.Context, args map[string]any, env *Env) (any, error) 
 		out = append(out, fmt.Sprintf("#%d [%s] %s", h.seq, h.role, h.snip))
 	}
 	return strings.Join(out, "\n"), nil
+}
+
+// headTailSample：超过 n 个字符时，取前半 n/2 + 后半 n/2。
+func headTailSample(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	half := n / 2
+	return string(r[:half]) + "\n…\n" + string(r[len(r)-half:])
 }
 
 func truncate(s string, n int) string {

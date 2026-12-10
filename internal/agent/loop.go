@@ -522,6 +522,28 @@ func (a *Agent) SendWithTools(ctx context.Context, t *Turn, text string, images 
 // 这里**保留全部图片**，"只留最后一张"由 stripAllButLastImage 对整份 surface
 // 统一处理。以前在 toWire 里按传入切片剥图，而缓存只把新消息过一遍 toWire，
 // 缓存里的旧图就再也不会被剥 —— 连续带图时 base64 一轮一轮累积。
+// 工具结果的发送投影（与入库解耦）。
+//
+// 库里有全文，发出去只给"头 + 尾 + 一句怎么取回中间"。
+// 关键：这段投影**只依赖消息自身内容与 seq**，不依赖它离现在多远——
+// 位置相关的裁剪会让同一条消息在不同回合里投影出不同结果，
+// 前缀一变，提示词缓存就整段作废（这个坑之前踩过一次）。
+const (
+	pruneThresholdRunes = 8192
+	pruneHeadRunes      = 4096
+	pruneTailRunes      = 1024
+)
+
+func projectToolResult(seq int, s string) string {
+	r := []rune(s)
+	if len(r) <= pruneThresholdRunes {
+		return s
+	}
+	return string(r[:pruneHeadRunes]) +
+		fmt.Sprintf("\n\n[... 工具输出中间已裁剪（原文 %d 字符）；完整内容在会话记录里，用 recall around=%d 查看 ...]\n\n", len(r), seq) +
+		string(r[len(r)-pruneTailRunes:])
+}
+
 func toWire(msgs []store.Message, reg map[string]*tools.Spec, echoField string) ([]llm.Message, bool) {
 	out := make([]llm.Message, 0, len(msgs))
 	for _, m := range msgs {
@@ -532,6 +554,18 @@ func toWire(msgs []store.Message, reg map[string]*tools.Spec, echoField string) 
 				parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": inlineImage(img)}})
 			}
 			content = parts
+		}
+		if m.Role == "tool" {
+			switch c := content.(type) {
+			case string:
+				content = projectToolResult(m.Seq, c)
+			case []map[string]any:
+				for _, part := range c {
+					if t, ok := part["text"].(string); ok {
+						part["text"] = projectToolResult(m.Seq, t)
+					}
+				}
+			}
 		}
 		w := llm.Message{Role: m.Role, Content: content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID}
 		// 思考回传：DeepSeek 系要求 assistant 历史带上它，否则多轮里模型每轮都在"重新想"
