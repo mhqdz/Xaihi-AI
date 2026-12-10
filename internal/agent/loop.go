@@ -779,7 +779,10 @@ func compact(msgs []llm.Message, keep int, budget int, ratio float64) []llm.Mess
 		cut--
 	}
 	if cut == 0 && origCut > 0 {
-		cut = origCut
+		// 整段里找不到 user 边界：宁可这次不压缩，也不能把 tool_call 和它的结果拆开。
+		// 协议被破坏（tool 结果没有对应的 assistant）比"这次没压成"严重得多。
+		// 超预算交给兜底闸，它会报出是哪一组工具链太大。
+		return msgs
 	}
 	if cut <= 0 {
 		return msgs

@@ -63,3 +63,20 @@ func TestCompactKeepsMoreWhenBudgetAllows(t *testing.T) {
 		t.Fatalf("按预算应保留更多，实际 %d 条", len(out))
 	}
 }
+
+// 找不到 user 边界时宁可这次不压缩，也不能把 tool_call 与结果拆开。
+// （原来会退回原切点，正好落在 tool 消息上 → 请求里出现"没有 assistant 的 tool 结果"）
+func TestCompactNeverSplitsToolPair(t *testing.T) {
+	in := []llm.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "assistant", Content: "我跑个命令", ToolCalls: []llm.ToolCall{{
+			ID: "c1", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"ls"}`},
+		}}},
+		{Role: "tool", ToolCallID: "c1", Content: strings.Repeat("x", 500)},
+		{Role: "tool", ToolCallID: "c1", Content: strings.Repeat("y", 500)},
+	}
+	out := compact(in, 1, 1, 2.0) // 预算极小，逼它压缩
+	if len(out) != len(in) {
+		t.Fatalf("找不到 user 边界时不应压缩：%d → %d", len(in), len(out))
+	}
+}
