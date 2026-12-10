@@ -913,6 +913,48 @@ func (a *Agent) willSummarize(c *store.Conversation, sys string, specs any) bool
 	return ok
 }
 
+// 摘要的两种 prompt：新建检查点 / 与已有检查点合并。
+//
+// 结构照搬 DSH（MIT）的 8 段模板——它不是"摘要要写得好"，而是**规定什么必须活下来**：
+// 路径、命令、报错原文、数值、用户原话，这些都是无法重新推导的东西。
+// 中文场景额外加一条：叙述用中文，精确串逐字保留原文，不许翻译。
+const summaryPrompt = `你是压缩引擎。把下面的对话压成一份结构化检查点，让另一个模型能接着干活、不必回头重读。
+
+严格按下面的 Markdown 结构输出，每一节都必须保留；没有内容就写 (none)，不许删节：
+
+## 原始需求与目标
+## 关键技术概念
+## 文件与代码
+## 错误与修复
+## 待办
+## 当前工作
+## 下一步
+## 关键上下文
+
+规则：
+- 叙述用中文；文件路径、命令、报错原文、标识符、数值、函数签名**逐字保留原文**，不要翻译、不要改写。
+- 用户的原话与纠正要如实引用，不要转述成你自己的话。
+- 不确定的写"不确定"，不要编造。
+- 不要提"这是摘要"或"上下文被压缩"。`
+
+const summaryMergePrompt = `你是压缩引擎。下面是已有的检查点和需要并入的新对话。请合并成一份**新的**结构化检查点：
+仍然是那 8 节的结构，保留仍然成立的事实，丢掉已经过时的，把新信息合并进去，不要简单叠加。
+
+## 原始需求与目标
+## 关键技术概念
+## 文件与代码
+## 错误与修复
+## 待办
+## 当前工作
+## 下一步
+## 关键上下文
+
+规则：
+- 叙述用中文；文件路径、命令、报错原文、标识符、数值、函数签名**逐字保留原文**，不要翻译、不要改写。
+- 用户的原话与纠正要如实引用。
+- 不确定的写"不确定"，不要编造。
+- 不要提"这是摘要"或"上下文被压缩"。`
+
 // maybeSummarize：超过预算时，把"最近 keep 条之前"的消息交给摘要模型，
 // 生成检查点（summary + upto + model + ts）。失败不阻断本轮（降级为轻量裁剪）。
 func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep int, sys string, specs any) error {
@@ -926,25 +968,65 @@ func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep 
 	if !ok {
 		return nil
 	}
+	// 摘要输入：按角色分配取样额度，并设总上限。
+	// 原来每条只给末尾 400 字——一条 7000 字的工具输出只贡献最后 400 字，
+	// 而"最后 400 字"往往是日志尾巴，未必有信息。用户原话必须尽量全留。
+	const (
+		sumUserChars  = 4000   // 用户原话（含纠正）最重要
+		sumAsstChars  = 1500   // 助手正文：结论与决策
+		sumToolChars  = 1200   // 工具输出：多半是日志，头尾各取一半
+		sumInputChars = 120000 // 总输入上限（约 60K token，r≈2）
+		sumOutChars   = 6000   // 摘要目标长度（≈3K token）
+	)
+
 	var b strings.Builder
-	head := "把下面的对话压缩成不超过 400 字的摘要，供后续继续工作使用。"
 	if c.Summary != "" {
-		// 只把上次摘要之后的新增部分交给模型，旧的摘要作为起点带上，
+		// 只把上次检查点之后的新增部分交给模型，旧的作为起点带上，
 		// 免得每次都把整段历史重发一遍。
-		head = "下面是已有摘要和新增对话。把它们合并成不超过 400 字的摘要，供后续继续工作使用。"
-		b.WriteString("[已有摘要]\n")
+		b.WriteString("[已有检查点]\n")
 		b.WriteString(c.Summary)
 		b.WriteString("\n\n[新增对话]\n")
 	}
+	type piece struct {
+		role string
+		text string
+	}
+	var pieces []piece
 	for _, m := range c.Messages[start:cut] {
-		b.WriteString(m.Role)
+		cap := sumAsstChars
+		switch m.Role {
+		case "user":
+			cap = sumUserChars
+		case "tool":
+			cap = sumToolChars
+		}
+		pieces = append(pieces, piece{m.Role, headTailRunes(m.Content, cap)})
+	}
+	total := 0
+	for _, p := range pieces {
+		total += len([]rune(p.text))
+	}
+	// 超总量就丢最早的：越近的内容越决定"当前在做什么"
+	drop := 0
+	for total > sumInputChars && drop < len(pieces)-4 {
+		total -= len([]rune(pieces[drop].text))
+		drop++
+	}
+	if drop > 0 {
+		b.WriteString(fmt.Sprintf("（更早的 %d 条已省略）\n", drop))
+	}
+	for _, p := range pieces[drop:] {
+		b.WriteString(p.role)
 		b.WriteString(": ")
-		b.WriteString(tailRunes(m.Content, 400))
+		b.WriteString(p.text)
 		b.WriteString("\n")
 	}
-	prompt := head + "务必保留：" +
-		"任务目标、已确认的决策、涉及的文件路径与服务端口、遇到的问题与结论、下一步。" +
-		"不要编造；不确定就写\"不确定\"。\n\n" + b.String()
+
+	prompt := summaryPrompt
+	if c.Summary != "" {
+		prompt = summaryMergePrompt
+	}
+	prompt += "\n\n" + b.String()
 
 	// 摘要模型：profile.Summarizer 指定，否则用自己
 	sumProfile := a.profile
@@ -963,7 +1045,8 @@ func (a *Agent) maybeSummarize(ctx context.Context, c *store.Conversation, keep 
 	}
 	sc := llm.New(sumBase, sumKey)
 	out, err := sc.Chat(ctx, llm.ChatRequest{Model: sr.ModelID, ReasoningEffort: sumProfile.ReasoningEffort,
-		Messages: []llm.Message{{Role: "user", Content: prompt}}})
+		MaxTokens: 3000, // 目标约 6000 字符；给足但别让它写成一篇小说
+		Messages:  []llm.Message{{Role: "user", Content: prompt}}})
 	if err != nil || strings.TrimSpace(out) == "" {
 		return err
 	}

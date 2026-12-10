@@ -293,3 +293,14 @@ func wireChars(msgs []llm.Message) (chars, images int) {
 	}
 	return chars, images
 }
+
+// headTailRunes：超过 n 个字符时，取前半 + 后半（各一半）。
+// 摘要输入用它取样：日志类内容的结论往往在末尾，只留尾部同样会丢，只留头部更会丢。
+func headTailRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	half := n / 2
+	return string(r[:half]) + "\n…\n" + string(r[len(r)-half:])
+}
