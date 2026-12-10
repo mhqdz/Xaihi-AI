@@ -162,3 +162,29 @@ func TestPressureSkipsSummarized(t *testing.T) {
 		t.Fatalf("摘要覆盖后压力应下降：%d → %d", before, after)
 	}
 }
+
+// 同一个 SummaryUpto、但摘要正文变了（合并/重写），surface 缓存必须重建，
+// 否则会把旧摘要对应的视图继续复用。
+func TestSurfaceCacheKeyedOnCheckpoint(t *testing.T) {
+	a, c := testAgent(t, 0, 100000)
+	surfaceMu.Lock()
+	surfaceCacheMap = map[string]*surfaceCache{}
+	surfaceMu.Unlock()
+
+	a.buildSurface(c, nil, 2)
+	c.Summary = "第一版摘要"
+	a.buildSurface(c, nil, 2)
+	first := surfaceCacheMap[c.ID]
+	if first == nil {
+		t.Fatal("缓存没建立")
+	}
+	c.Summary = "第二版摘要"
+	a.buildSurface(c, nil, 2)
+	second := surfaceCacheMap[c.ID]
+	if second == first {
+		t.Fatal("摘要变了却复用了同一个缓存条目")
+	}
+	if second.checkpoint != "第二版摘要" {
+		t.Fatalf("缓存里的 checkpoint 不对：%q", second.checkpoint)
+	}
+}

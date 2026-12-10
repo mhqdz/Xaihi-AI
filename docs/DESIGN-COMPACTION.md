@@ -22,7 +22,7 @@
 | §4.4 三层投影 + recall | 未做 | |
 | §4.5 多 profile 二次压缩 | 未做 | |
 | §4.6 compactions 表 | 未做 | |
-| §4.7 缓存键补版本 | 未做 | |
+| §4.7 缓存键补版本 | **部分** | 已补 `checkpoint`（摘要正文）进键；`retainPolicy` / `prunePolicyVersion` 要等策略落地后再加 |
 
 ### 实测校验（2026-12-10）
 

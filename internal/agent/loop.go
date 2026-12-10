@@ -644,6 +644,7 @@ type surfaceCache struct {
 	reasoningField string
 	profile        string
 	summaryUpto    int
+	checkpoint     string        // 摘要正文：同 upto 换了摘要内容时必须重建
 	msgs           []llm.Message // 不含 system；已按"只留最后一张图"处理
 }
 
@@ -685,7 +686,8 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 	var prev []llm.Message
 	start := 0
 	if cache != nil && cache.budget == budget && cache.reasoningField == echo &&
-		cache.profile == a.profile.Name && cache.summaryUpto == c.SummaryUpto && len(cache.msgs) > 0 {
+		cache.profile == a.profile.Name && cache.summaryUpto == c.SummaryUpto &&
+		cache.checkpoint == c.Summary && len(cache.msgs) > 0 {
 		for i, m := range body {
 			if m.Seq > cache.lastSeq {
 				start = i
@@ -723,7 +725,7 @@ func (a *Agent) buildSurface(c *store.Conversation, reg map[string]*tools.Spec, 
 	}
 	surfaceMu.Lock()
 	surfaceCacheMap[c.ID] = &surfaceCache{lastSeq: lastSeq, budget: budget, reasoningField: echo,
-		profile: a.profile.Name, summaryUpto: c.SummaryUpto, msgs: all}
+		profile: a.profile.Name, summaryUpto: c.SummaryUpto, checkpoint: c.Summary, msgs: all}
 	surfaceMu.Unlock()
 	return all, compacted
 }
